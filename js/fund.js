@@ -29,6 +29,18 @@ function computeMemberStats(monthFilter = 'all') {
   return stats;
 }
 
+// Ai cần nhắc đóng tiền qua Email: bỏ các khoản "Chờ duyệt" vì người đó đã báo chuyển khoản rồi (máy chủ cũng tính như vậy)
+function computeEmailDebtList() {
+  const stats = computeMemberStats('all');
+  return state.members
+    .map(m => {
+      const items = (stats[m.id]?.unpaidItems || []).filter(it => it.status !== 'pending' && it.share > 0);
+      return { member: m, items, count: items.length, owes: items.reduce((s, it) => s + it.share, 0) };
+    })
+    .filter(x => x.owes > 0)
+    .sort((a, b) => b.owes - a.owes);
+}
+
 function resolveNoteBuyerName(note) {
   if (note && note.buyerId && state && Array.isArray(state.members)) {
     const live = state.members.find(m => m.id === note.buyerId);
@@ -49,6 +61,91 @@ function computeNoteReport(monthFilter = monthKey(0)) {
   return { notes, total, entries };
 }
 
+// Từ thường hay gặp có chứa một chữ trùng tên người ("hoa quả", "hải sản", "sinh nhật"...): không tính là tên người
+const NOTE_COMMON_PHRASES = [
+  'an (?:toàn|ninh|giang)|công an|hội an|bình an|nghệ an|long an|tiếng anh|anh em|em bé|trẻ em',
+  'bình (?:gas|ga|nước|nóng|lọc|điện|sữa|giữ|chữa|cứu|hoa|xịt|xăng|đun|siêu|chứa|phun|tưới|thủy|thường|dân|dương|định|thuận|thạnh|phước|tân)|(?:vỏ|cọc|trung|hòa|thái|ninh|quảng) bình',
+  'hoa (?:quả|tươi|hồng|lan|cúc|sen|ly|đào|mai|giấy|văn|màu|lá|hướng)|(?:nước|bó|lẵng|giỏ|chậu|lọ|bông|cây|cành|tiệm|shop|thanh|trung) hoa',
+  'hải (?:sản|quan|phòng|dương|đăng|quỳ|vị)|thượng hải|hà (?:nội|giang|nam|tĩnh|lan)|hằng (?:tháng|ngày|tuần|năm|quý)',
+  'hương (?:muỗi|thắp|trầm|liệu|vị|nén|vòng|thơm)|(?:nén|thẻ|bó|thắp|ngũ vị|quê|đinh) hương|dung (?:dịch|tích|môi|lượng)|nội dung',
+  'sơn (?:tường|nước|móng|dầu|lót|chống|cửa|nhà|xe|xịt|màu|la|tây)|(?:thùng|nước|lon|cọ|thợ|lạng|sầm) sơn|trang (?:trí|bị|điểm|phục|sức|web|trại)|(?:khẩu|nha|thời) trang',
+  'thu (?:gom|dọn|ngân|nhập|hộ|phí|âm)|(?:trung|mùa|doanh|cá) thu|thanh (?:toán|lý|long|tra|niên|đạm|hóa|xuân|trà|sắt|gỗ|nẹp|treo)|âm thanh',
+  'chi (?:tiền|phí|tiêu|tiết|nhánh|phiếu|vặt)|(?:kim|thu|khoản|tổng) chi|kim (?:khâu|loại|chỉ|tiêm|cương|băng)|yến (?:mạch|sào)|(?:tổ|nước|tiệc) yến',
+  'tài (?:khoản|liệu|chính|sản|trợ|xế|lộc)|gia (?:vị|đình|hạn|dụng|công|cầm|súc|sư)|(?:quốc|tham|chuyên) gia|hồng (?:trà|xiêm|sâm|ngâm|giòn|treo)|(?:quả|trái|màu) hồng',
+  'đào (?:tạo|hố|đất|ngâm)|(?:quả|trái|cành|trà|nước) đào|linh (?:kiện|tinh|động|hoạt|chi)|bảo (?:hiểm|hành|dưỡng|vệ|quản|trì|hộ|mẫu|đảm)|liên (?:hoan|lạc|hệ|kết|quan|tục)',
+  'điều hòa|hòa (?:tan|nhạc|lưới|lạc)|(?:thông|văn|chứng|chí) minh|minh (?:họa|bạch)|long (?:nhãn|não|xuyên)|(?:hạ|vĩnh|thăng) long|(?:cáp|mì|điện|dạ|phản|x) quang|quang học',
+  '(?:sinh|chủ|trực|cập|tiếng) nhật|nhật (?:bản|ký|báo)|(?:ngày|sáng|trưa|chiều|tối|ô) mai|(?:phong|hà|thái|ba) lan|lan can|cúc áo|trà cúc|(?:kiến|cấu) trúc|thảo (?:dược|mộc|luận)|(?:trà|hội) thảo',
+  '(?:miền|việt|quần|áo|giày|phía) nam|nam (?:giới|định)|(?:miền|thuốc) bắc|bắc (?:kạn|giang|ninh)|đông (?:lạnh|đá|trùng|y)|(?:mùa|thịt|cấp|tủ|rã) đông|(?:mùa|du|đồng) xuân|hạ (?:nhiệt|sốt)|mùa hạ',
+  '(?:vòi|hạt|củ|ngó|trà) sen|(?:quả|trái|nước) lê|(?:xử|quản|vật|đại|hộ|tâm|trợ) lý|lý do|trung tâm|tín (?:dụng|chỉ)|uy tín|(?:xúc xích|bia|thủ) đức|phú (?:quốc|yên|thọ|nhuận)|đá quý|hàng quý',
+  'cường (?:lực|độ)|tăng cường|(?:hạnh|vĩnh) phúc|(?:phanh|dầu) thắng|thắng xe|hiếu hỉ|trung (?:quốc|bình)|(?:miền|tập) trung|thủy (?:tinh|điện|sản)|trân châu|châu (?:âu|á)|mỹ phẩm|(?:thẩm|gà|táo) mỹ|vi sóng',
+  'vải nhung|ngân (?:hàng|sách)|(?:nước|cá hồi|tiếng) nga|vân tay|phương tiện|địa phương|(?:nha|sách giáo) khoa|quốc khánh|toàn (?:bộ|phòng)|ngọc trai'
+].join('|').replace(/ /g, '\\s+');
+// Tên người đồng thời là từ thường: đứng một mình, viết thường thì coi là tên món, không phải người
+const NOTE_COMMON_WORDS = new Set('an anh bắc bảo bình châu chi cúc dung đào đông đức em gia giang hà hạ hải hằng hiếu hoa hòa hồng hương khoa kim lan lê liên linh long lý mai mận minh mơ mỹ na nam nga ngân ngọc nhật nhung phú phương quang quý sang sen sơn tài tâm thanh thảo thắng thơm thu thủy toàn trang trúc trung tùng vân vi việt xuân yến'.split(' '));
+
+/**
+ * Tìm những người được nhắc là người trả tiền trong câu note.
+ * markedText: câu note đã thay mỗi số tiền bằng dấu ¤.
+ * Trả về { people: [{ m, ranges }], unsure }. unsure = chỉ thấy tên người mua cùng, chưa rõ ai trả.
+ */
+function findNoteBuyers(markedText, members) {
+  const L = '(?<![\\p{L}\\p{N}])';
+  const R = '(?![\\p{L}\\p{N}])';
+  const payVerb = new RegExp(`^\\s*[,:-]?\\s*(?:(?:đã|vừa|mới|đi)\\s+)*(?:mua|trả|tra|ứng|ung|chi|đóng|dong|góp|gop|gửi|gui|nạp|đặt|thanh\\s*toán|thanh\\s*toan)${R}`, 'iu');
+  const timeWords = new RegExp(`${L}(?:(?:hôm|hom)\\s+(?:nay|qua|kia)|(?:sáng|trưa|chiều|tối|đêm)(?:\\s+(?:nay|qua))?|(?:tuần|tháng)\\s+(?:này|trước)|(?:vừa|mới)\\s+(?:nãy|rồi|xong)|(?:ngày\\s+)?\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?|chủ\\s+nhật|thứ\\s+(?:hai|ba|tư|năm|sáu|bảy|\\d))${R}`, 'giu');
+  // Đứng ngay sau các chữ này thì là món hoặc người NHẬN, không phải người trả
+  const notBuyerBefore = new RegExp(`${L}(?:mua|bán|đổi|thay|trả|nợ|đưa|gửi|chuyển|cho|hộ|giúp|giùm|dùm|tặng|mừng|đón|thăm|sinh\\s+nhật)\\s*$`, 'iu');
+  const buyerBefore = new RegExp(`${L}(?:của|cua|do|bởi|boi)\\s*$`, 'iu');
+  const withBefore = new RegExp(`(?:${L}(?:và|va|cùng|cung|với|voi)|&)\\s*$`, 'iu');
+  const isShouting = !/\p{Ll}/u.test(markedText);
+  const phrases = [...markedText.matchAll(new RegExp(`${L}(?:${NOTE_COMMON_PHRASES})${R}`, 'giu'))].map(x => [x.index, x.index + x[0].length]);
+
+  const hits = [];
+  members.forEach(m => {
+    const parts = String(m.name || '').trim().split(/\s+/).filter(Boolean);
+    // "Nguyễn Văn An" -> nhận cả "Nguyễn Văn An", "Văn An" và "An"
+    const forms = parts.map((_, i) => parts.slice(i)).filter(f => f.length > 1 || f[0].length >= 2);
+    if (!forms.length) return;
+    const re = new RegExp(`${L}((?:anh|chị|chi|bạn|ban|em)\\s+)?(${forms.map(f => f.map(escapeRegex).join('\\s+')).join('|')})${R}`, 'giu');
+    for (const x of markedText.matchAll(re)) {
+      hits.push({ m, title: !!x[1], word: x[2], full: /\s/.test(x[2]), start: x.index, end: x.index + x[0].length, nameStart: x.index + (x[1] || '').length });
+    }
+  });
+  // Hai tên đè lên nhau: ưu tiên tên có "anh/chị/bạn" đứng trước, rồi tới tên dài hơn
+  const beats = (o, h) => (o.title !== h.title ? o.title : o.word.length > h.word.length);
+  const isLoser = h => hits.some(o => o.m !== h.m && o.start < h.end && h.start < o.end && beats(o, h));
+
+  const payers = [];
+  const partners = [];
+  hits.filter(h => !isLoser(h)).forEach(h => {
+    const before = markedText.slice(0, h.start);
+    const after = markedText.slice(h.end);
+    const sure = h.title || h.full;
+    if (!sure && phrases.some(p => p[0] < h.end && h.nameStart < p[1])) return;
+    if (notBuyerBefore.test(before)) return;
+    const lead = before.replace(timeWords, ' ');
+    const isFirst = /^[\s,.:;-]*$/.test(lead);
+    const isCapital = !isShouting && !isFirst && /^\p{Lu}/u.test(h.word);
+    const isName = sure || isCapital || !NOTE_COMMON_WORDS.has(h.word.toLowerCase());
+    const atEnd = /^[\s]*(?:$|[¤,.;:-])/.test(after);
+    const nothingElse = isFirst && !after.replace(/[¤\s,.:;-]/g, '');
+    if (payVerb.test(after)) payers.push(h);
+    else if (withBefore.test(before)) { if (isName) partners.push(h); }
+    else if (isFirst) { if (isName || !nothingElse || /^\p{Lu}/u.test(h.word)) payers.push(h); }
+    else if (isName && (atEnd || buyerBefore.test(before) || /[¤,;][\s,.:;-]*$/.test(before))) payers.push(h);
+  });
+
+  const people = [];
+  payers.concat(partners).forEach(h => {
+    const old = people.find(p => p.m === h.m);
+    if (old) old.ranges.push([h.start, h.end]);
+    else people.push({ m: h.m, ranges: [[h.start, h.end]] });
+  });
+  return { people, unsure: !payers.length && partners.length > 0 };
+}
+
+const AMBIGUOUS_AMOUNT_MSG = 'Câu này có nhiều số tiền nên chưa rõ tổng là bao nhiêu. Bạn ghi lại đúng 1 số tiền cuối cùng nhé (VD: "Mua rau 80k").';
+
 /**
  * Parser Note chi vặt chuẩn Unicode tiếng Việt:
  * - Không dùng \b (gãy trên ký tự có dấu như "trứng", "trà", "kẹo").
@@ -62,13 +159,58 @@ function parseQuickNote(rawText) {
   const candidates = [];
   const patterns = [
     {
-      re: /(?<![\p{L}\p{N}])(\d+(?:[.,]\d+)?)\s*(tr|triệu|trieu)(?![\p{L}\p{N}])/giu,
-      calc: m => Math.round(parseFloat(m[1].replace(',', '.')) * 1000000),
+      re: /(?<![\p{L}\p{N}])(nửa|nua)\s*(tr|triệu|trieu)(?![\p{L}\p{N}])/giu,
+      calc: () => 500000,
+      priority: 4
+    },
+    {
+      // "1 triệu rưỡi", "2tr rưỡi"
+      re: /(?<![\p{L}\p{N}])(\d+)\s*(?:triệu|trieu|tr)\s*(?:rưỡi|ruoi)(?![\p{L}\p{N}])/giu,
+      calc: m => parseInt(m[1], 10) * 1000000 + 500000,
+      priority: 4
+    },
+    {
+      // "1tr500k", "1 triệu 200 nghìn"
+      re: /(?<![\p{L}\p{N}])(\d+)\s*(?:triệu|trieu|tr)\s*(\d{1,3})\s*(?:k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}])/giu,
+      calc: m => parseInt(m[1], 10) * 1000000 + parseInt(m[2], 10) * 1000,
+      priority: 4
+    },
+    {
+      re: /(?<![\p{L}\p{N}])(\d+)\s*(tr|triệu|trieu)(\d{1,3})(?![\p{L}\p{N}])/giu,
+      calc: m => {
+        const major = parseInt(m[1], 10) * 1000000;
+        const fracStr = m[3];
+        const mult = fracStr.length === 1 ? 100000 : fracStr.length === 2 ? 10000 : 1000;
+        return major + parseInt(fracStr, 10) * mult;
+      },
+      priority: 4
+    },
+    {
+      re: /(?<![\p{L}\p{N}])(\d+)\s*(k|nghìn|nghin|ngàn|ngan)(\d{1,2})(?![\p{L}\p{N}])/giu,
+      calc: m => {
+        const major = parseInt(m[1], 10) * 1000;
+        const fracStr = m[3];
+        const mult = fracStr.length === 1 ? 100 : 10;
+        return major + parseInt(fracStr, 10) * mult;
+      },
+      priority: 4
+    },
+    {
+      re: /(?<![\p{L}\p{N}-])(\d+(?:[.,]\d+)*)\s*(tr|triệu|trieu)(?![\p{L}\p{N}-])/giu,
+      calc: m => {
+        const s = m[1];
+        const num = /^\d{1,3}(?:[.,]\d{3})+$/.test(s) ? parseInt(s.replace(/[.,]/g, ''), 10) : parseFloat(s.replace(',', '.'));
+        return Number.isFinite(num) ? Math.round(num * 1000000) : 0;
+      },
       priority: 3
     },
     {
-      re: /(?<![\p{L}\p{N}])(\d+(?:[.,]\d+)?)\s*(k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}])/giu,
-      calc: m => Math.round(parseFloat(m[1].replace(',', '.')) * 1000),
+      re: /(?<![\p{L}\p{N}-])(\d+(?:[.,]\d+)*)\s*(k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}-])/giu,
+      calc: m => {
+        const s = m[1];
+        const num = /^\d{1,3}(?:[.,]\d{3})+$/.test(s) ? parseInt(s.replace(/[.,]/g, ''), 10) : parseFloat(s.replace(',', '.'));
+        return Number.isFinite(num) ? Math.round(num * 1000) : 0;
+      },
       priority: 3
     },
     {
@@ -83,17 +225,33 @@ function parseQuickNote(rawText) {
     }
   ];
 
+  // Các con số KHÔNG phải tiền: số điện thoại, ngày tháng, năm
+  const notMoneyRanges = [];
+  [
+    /(?<![\p{L}\p{N}+])(?:\+?84|0)(?:[\s.-]?\d){9}(?![\p{L}\p{N}])/giu,
+    /(?<![\p{L}\p{N}])\d{4}[/-]\d{1,2}[/-]\d{1,2}(?![\p{L}\p{N}])/giu,
+    /(?<![\p{L}\p{N}])\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}(?![\p{L}\p{N}])/giu,
+    /(?<![\p{L}\p{N}])(?:0?[1-9]|1[0-2])\s*[/-]\s*(?:19|20)\d{2}(?![\p{L}\p{N}])/giu,
+    /(?<![\p{L}\p{N}])năm\s+(?:19|20)\d{2}(?![\p{L}\p{N}])/giu
+  ].forEach(re => {
+    for (const x of text.matchAll(re)) notMoneyRanges.push([x.index, x.index + x[0].length]);
+  });
+
   for (const p of patterns) {
     let match;
     while ((match = p.re.exec(text)) !== null) {
       const val = p.calc(match);
+      const start = match.index;
+      const end = start + match[0].length;
+      if (notMoneyRanges.some(r => start < r[1] && r[0] < end)) continue;
       if (val > 0) {
         candidates.push({
           amount: val,
-          index: match.index,
-          end: match.index + match[0].length,
+          index: start,
+          end,
           length: match[0].length,
-          priority: p.priority
+          priority: p.priority,
+          raw: match[0]
         });
       }
     }
@@ -109,60 +267,72 @@ function parseQuickNote(rawText) {
     }
   }
 
-  const explicitUnitCands = nonOverlapping.filter(c => c.priority === 3 || c.priority === 1);
-  const multiMoneyCands = nonOverlapping.filter(c => c.priority === 3 || c.priority === 1 || (c.priority === 2 && c.amount >= 1000));
+  // "2 x 15k", "3 hộp sữa x 25k", "35k x 3": nhân số lượng với giá
+  nonOverlapping.forEach(c => {
+    const before = text.slice(0, c.index).match(/(?<![\p{L}\p{N}.,/])(\d{1,3})(?![\p{L}\p{N}.,/])([^\d,;]*?)(\s*[x×*]\s*)$/iu);
+    const after = text.slice(c.end).match(/^\s*[x×*]\s*(\d{1,3})(?![\p{L}\p{N}/]|[.,]\d)/iu);
+    if (before && Number(before[1]) > 0) {
+      c.amount *= Number(before[1]);
+      c.index -= before[2].trim() ? before[3].length : before[0].length;
+    } else if (after && Number(after[1]) > 0) {
+      c.amount *= Number(after[1]);
+      c.end += after[0].length;
+    }
+  });
+
+  const explicitUnitCands = nonOverlapping.filter(c => c.priority !== 2);
+  // Số trần (không có k/tr/đ) đứng chung với số có đơn vị: chỉ tính khi trông giống tiền thật
+  const plainMoneyCands = nonOverlapping.filter(c => {
+    if (c.priority !== 2 || c.amount < 1000) return false;
+    const digits = c.raw.trim();
+    if (/đ|vn/i.test(digits) || /[.,]/.test(digits)) return true;
+    return digits[0] !== '0' && digits.length <= 9 && Number(digits) % 500 === 0;
+  });
   let chosenCands;
-  if (explicitUnitCands.length >= 2) {
-    chosenCands = explicitUnitCands;
-  } else if (explicitUnitCands.length >= 1 && multiMoneyCands.length >= 2) {
-    chosenCands = multiMoneyCands;
+  if (explicitUnitCands.length) {
+    chosenCands = explicitUnitCands.concat(plainMoneyCands);
   } else {
     nonOverlapping.sort((a, b) => (b.end - a.end) || (b.priority - a.priority) || (b.length - a.length));
     chosenCands = [nonOverlapping[0]];
+    // "rau 15000, thịt 20000": trước đây chỉ lấy số cuối và bỏ mất 15.000đ
+    if (plainMoneyCands.length >= 2) return { error: 'ambiguous_amount' };
+  }
+  if (chosenCands.length >= 2) {
+    const L = '(?<![\\p{L}\\p{N}])';
+    let probe = text;
+    [...chosenCands].sort((a, b) => b.index - a.index).forEach(c => {
+      probe = probe.slice(0, c.index) + ' ¤ ' + probe.slice(c.end);
+    });
+    const notSum = new RegExp(`${L}(?:thối|thoi lai|trả lại|tra lai|giảm|giam gia|bớt|còn|khuyến mãi)(?:\\s+\\p{L}+){0,2}\\s*¤`, 'iu');
+    const typoTr = new RegExp(`${L}\\d+\\s+tr\\s+tr\\p{L}`, 'iu');
+    if (notSum.test(probe) || typoTr.test(text)) return { error: 'ambiguous_amount' };
   }
   const amount = chosenCands.reduce((sum, c) => sum + c.amount, 0);
   if (!isValidMoneyAmount(amount)) {
     return { error: 'amount_limit', amount };
   }
 
-  let withoutAmount = text;
+  // Thay mỗi số tiền bằng dấu ¤ để biết tên người đứng trước hay sau số tiền
+  let markedText = text;
   [...chosenCands].sort((a, b) => b.index - a.index).forEach(c => {
-    withoutAmount = withoutAmount.slice(0, c.index) + ' ' + withoutAmount.slice(c.end);
+    markedText = markedText.slice(0, c.index) + ' ¤ ' + markedText.slice(c.end);
   });
-  withoutAmount = withoutAmount.replace(/\s+/g, ' ').trim();
+  markedText = markedText.replace(/\s+/g, ' ').trim();
 
   let buyerId = '';
   let buyerName = '';
-  let matchedBuyerToken = '';
-  let matchedBuyerPos = ''; // 'full' | 'start' | 'end'
-  for (const m of state.members) {
-    const fullRe = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(m.name)}(?![\\p{L}\\p{N}])`, 'iu');
-    if (fullRe.test(withoutAmount)) {
-      buyerId = m.id;
-      buyerName = m.name;
-      matchedBuyerToken = m.name;
-      matchedBuyerPos = 'full';
-      break;
+  const found = findNoteBuyers(markedText, state.members);
+  if (found.people.length >= 2 || found.unsure) {
+    const names = found.people.map(x => x.m.name);
+    if (names.length === 1 && currentUser && currentUser.name && currentUser.name !== names[0]) names.unshift(currentUser.name);
+    if (found.people.length >= 2 && chosenCands.length >= 2) {
+      return { error: 'multi_person_multi_amount', names };
     }
-    const lastWord = m.name.trim().split(/\s+/).slice(-1)[0];
-    if (lastWord && lastWord.length >= 2) {
-      const startRe = new RegExp(`^(?:(?:anh|chị|chi|bạn|ban|em)\\s+)?(${escapeRegex(lastWord)})(?=[\\s,.:;-]|$)`, 'iu');
-      if (startRe.test(withoutAmount)) {
-        buyerId = m.id;
-        buyerName = m.name;
-        matchedBuyerToken = lastWord;
-        matchedBuyerPos = 'start';
-        break;
-      }
-      const endRe = new RegExp(`(?:(?:của|cua|bởi|boi|anh|chị|chi|bạn|ban|em)\\s+|[-,:]\\s*|\\s+)(${escapeRegex(lastWord)})\\s*$`, 'iu');
-      if (endRe.test(withoutAmount)) {
-        buyerId = m.id;
-        buyerName = m.name;
-        matchedBuyerToken = lastWord;
-        matchedBuyerPos = 'end';
-        break;
-      }
-    }
+    return { error: 'ambiguous_buyer', names };
+  }
+  if (found.people.length === 1) {
+    buyerId = found.people[0].m.id;
+    buyerName = found.people[0].m.name;
   }
 
   if (!buyerName) {
@@ -181,36 +351,52 @@ function parseQuickNote(rawText) {
     }
   }
 
-  let item = withoutAmount;
-  if (matchedBuyerToken) {
-    if (matchedBuyerPos === 'start') {
-      item = item.replace(new RegExp(`^(?:(?:anh|chị|chi|bạn|ban|em)\\s+)?${escapeRegex(matchedBuyerToken)}(?=[\\s,.:;-]|$)`, 'iu'), '');
-    } else if (matchedBuyerPos === 'end') {
-      item = item.replace(new RegExp(`(?:(?:của|cua|bởi|boi|anh|chị|chi|bạn|ban|em)\\s+|[-,:]\\s*|\\s+)${escapeRegex(matchedBuyerToken)}\\s*$`, 'iu'), '');
-    } else {
-      item = item.replace(new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(matchedBuyerToken)}(?![\\p{L}\\p{N}])`, 'giu'), '');
-    }
+  let item = markedText;
+  if (found.people.length === 1) {
+    [...found.people[0].ranges].sort((a, b) => b[0] - a[0]).forEach(([a, b]) => {
+      item = item.slice(0, a).replace(/(?<![\p{L}\p{N}])(?:của|cua|do|bởi|boi)\s*$/iu, '') + ' ' + item.slice(b);
+    });
+  }
+  // Bỏ "giá/hết/tổng" khi đứng ngay trước số tiền (giữ lại "giá đỗ", "đồ gia dụng", "tổng vệ sinh")
+  item = item
+    .replace(/(?<![\p{L}\p{N}])(?:giá|gia|hết|het|tổng|tong)(?:\s+(?:cộng|là))?\s*¤/giu, ' ')
+    .replace(/¤/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (found.people.length === 1) item = item.replace(/\s+(?:mua|trả|ứng|chi|đóng|góp)$/iu, '');
+  let noteDate = isoDate(0);
+  if (/(?<![\p{L}\p{N}])(hôm qua|hom qua)(?![\p{L}\p{N}])/iu.test(text)) {
+    noteDate = isoDate(-1);
+  } else if (/(?<![\p{L}\p{N}])(hôm kia|hom kia)(?![\p{L}\p{N}])/iu.test(text)) {
+    noteDate = isoDate(-2);
+  } else if (/(?<![\p{L}\p{N}])(tuần trước|tuan truoc)(?![\p{L}\p{N}])/iu.test(text)) {
+    noteDate = isoDate(-7);
   }
   item = item
-    .replace(/(?<![\p{L}\p{N}])(hôm nay|hom nay|giá|gia|hết|het|tổng|tong)(?![\p{L}\p{N}])/giu, '')
+    .replace(/(?<![\p{L}\p{N}])(hôm nay|hom nay|hôm qua|hom qua|hôm kia|hom kia|tuần trước|tuan truoc)(?![\p{L}\p{N}])/giu, '')
     .replace(/\s+/g, ' ')
     .trim();
   item = item.replace(/^[,.\-:\s]+|[,.\-:\s]+$/g, '');
   if (!item) item = 'Chi vặt sinh hoạt';
   else item = item.charAt(0).toUpperCase() + item.slice(1);
 
-  return { buyerId, buyerName, item, amount, date: isoDate(0), raw: text };
+  return { buyerId, buyerName, item, amount, date: noteDate, raw: text };
 }
 
 function handleAddSmartNote(inputEl) {
   const parsed = parseQuickNote(inputEl.value);
-  if (!parsed || parsed.error === 'amount_limit') {
-    showToast(
-      parsed && parsed.error === 'amount_limit'
-        ? `Số tiền quá lớn! Chỉ hỗ trợ tối đa ${fmtVND(MAX_AMOUNT_VND)} (1 tỷ VNĐ).`
-        : 'Chưa nhận diện được số tiền. VD: "5 trứng 30k" hoặc "Mua rau 15k"',
-      'error'
-    );
+  if (!parsed || parsed.error) {
+    let errMsg = 'Chưa nhận diện được số tiền. VD: "5 trứng 30k" hoặc "Mua rau 15k"';
+    if (parsed && parsed.error === 'amount_limit') {
+      errMsg = `Số tiền quá lớn! Chỉ hỗ trợ tối đa ${fmtVND(MAX_AMOUNT_VND)} (1 tỷ VNĐ).`;
+    } else if (parsed && parsed.error === 'multi_person_multi_amount') {
+      errMsg = 'Mỗi lần chỉ ghi một người và một khoản để tránh gộp nhầm số tiền.';
+    } else if (parsed && parsed.error === 'ambiguous_amount') {
+      errMsg = AMBIGUOUS_AMOUNT_MSG;
+    } else if (parsed && parsed.error === 'ambiguous_buyer') {
+      errMsg = `Có nhiều tên (${(parsed.names || []).join(', ')}). Hãy ghi rõ 1 người trả tiền (VD: "${(parsed.names && parsed.names[0]) || 'An'} mua chung 80k").`;
+    }
+    showToast(errMsg, 'error');
     if (typeof triggerShake === 'function') triggerShake(inputEl);
     return;
   }
@@ -228,8 +414,7 @@ function handleAddSmartNote(inputEl) {
 }
 
 function setFundSubTab(sub) {
-  state.fundSubTab = sub;
-  saveState();
+  if (state) state.fundSubTab = sub;
   document.getElementById('fundExpensesPanel').classList.toggle('hidden', sub !== 'expenses');
   document.getElementById('fundNotesPanel').classList.toggle('hidden', sub !== 'notes');
   document.querySelectorAll('.fund-sub-btn').forEach(btn => {
@@ -297,7 +482,7 @@ function renderOwnerFundCard(monthVal, stats) {
           <p class="text-[11px] text-slate-500">
             Đã duyệt thu: <strong class="text-emerald-700 num-tabular">${fmtVND(totalPaid)}</strong>
             • Chờ duyệt CK: <strong class="text-amber-700 num-tabular">${fmtVND(totalPending)}</strong>
-            • Còn thiếu: <strong class="text-rose-600 num-tabular">${fmtVND(totalOwes)}</strong>
+            • Còn thiếu: <strong class="text-rose-600 num-tabular">${fmtVND(Math.max(0, totalOwes - totalPending))}</strong>
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2 shrink-0">
@@ -327,6 +512,20 @@ function renderOwnerFundCard(monthVal, stats) {
     };
   }
 }
+
+
+function canCurrentUserDeleteExpense(exp) {
+  if (!exp || !currentUser) return false;
+  if (typeof isCurrentUserRoomOwner === 'function' && isCurrentUserRoomOwner()) return true;
+  if (typeof isCurrentUserRoomDeputy === 'function' && isCurrentUserRoomDeputy()) return true;
+  const myPhone = normalizePhone(currentUser.phone);
+  const myMember = (state && Array.isArray(state.members))
+    ? state.members.find(m => (currentUser.id && m.userId === currentUser.id) || (myPhone && normalizePhone(m.phone) === myPhone))
+    : null;
+  return !!((myMember && (exp.payerId === myMember.id || exp.createdBy === myMember.id)) || (currentUser.id && exp.createdBy === currentUser.id));
+}
+
+const openPaidExpenseIds = new Set();
 
 function renderFund() {
   setFundSubTab(state.fundSubTab || 'expenses');
@@ -417,12 +616,13 @@ function renderFund() {
             </div>
             <div class="text-right shrink-0 flex flex-col items-end gap-1">
               <p class="text-sm font-extrabold text-slate-900">${fmtVND(exp.amount)}</p>
-              <button data-delete-exp="${exp.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
+              ${canCurrentUserDeleteExpense(exp) ? `<button data-delete-exp="${exp.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
             </div>
           </div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-            ${exp.participants.map(pid => {
+          ${(() => {
+            const renderParticipantTile = (pid) => {
               const pm = getMember(pid);
+              const pidAttr = escapeHtml(pid);
               const status = getPaymentStatus(exp, pid);
               const share = getExpenseShare(exp, pid);
               const proof = exp.paymentProofs && exp.paymentProofs[pid];
@@ -444,30 +644,58 @@ function renderFund() {
               let actionHtml = '';
               if (status === 'paid') {
                 actionHtml = proof && (proof.proofImage || proof.note || proof.proofFileName)
-                  ? `<button data-pay-qr="${exp.id}|${pid}" class="shrink-0 min-h-[32px] px-2 py-1 rounded-lg bg-brand-100 text-brand-800 text-[11px] font-bold hover:bg-brand-200 inline-flex items-center gap-1" title="Xem biên lai đã duyệt"><i data-lucide="file-check-2" class="w-3 h-3"></i> Đã đóng</button>`
+                  ? `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[30px] px-2 py-1 rounded-lg bg-brand-100 text-brand-800 text-[11px] font-bold hover:bg-brand-200 inline-flex items-center gap-1" title="Xem biên lai đã duyệt"><i data-lucide="file-check-2" class="w-3 h-3"></i> Biên lai</button>`
                   : `<span class="text-[11px] font-bold text-brand-700 shrink-0 px-1">Đã đóng</span>`;
               } else if (status === 'pending') {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pid}" class="shrink-0 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg bg-amber-500 text-white text-[11px] font-bold hover:bg-amber-600 inline-flex items-center gap-1"><i data-lucide="${canVerify ? 'check-circle-2' : 'clock'}" class="w-3.5 h-3.5"></i> ${canVerify ? 'Duyệt CK' : 'Chờ duyệt'}</button>`;
+                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-amber-700 text-white text-[11px] font-bold hover:bg-amber-800 inline-flex items-center gap-1 shadow-sm"><i data-lucide="${canVerify ? 'check-circle-2' : 'clock'}" class="w-3.5 h-3.5"></i> ${canVerify ? 'Duyệt CK' : 'Chờ duyệt'}</button>`;
               } else if (status === 'rejected') {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pid}" class="shrink-0 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 inline-flex items-center gap-1"><i data-lucide="upload" class="w-3.5 h-3.5"></i> Gửi lại</button>`;
+                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 inline-flex items-center gap-1"><i data-lucide="upload" class="w-3.5 h-3.5"></i> Gửi lại</button>`;
               } else {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pid}" class="shrink-0 min-h-[34px] sm:min-h-0 px-2.5 py-1.5 rounded-lg bg-brand-600 text-white text-[11px] font-bold hover:bg-brand-700 inline-flex items-center gap-1"><i data-lucide="qr-code" class="w-3.5 h-3.5"></i> Trả</button>`;
+                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-brand-600 text-white text-[11px] font-bold hover:bg-brand-700 inline-flex items-center gap-1"><i data-lucide="qr-code" class="w-3.5 h-3.5"></i> Trả</button>`;
               }
 
               return `
-                <div class="flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs transition ${boxCls}">
-                  <button data-toggle-paid="${exp.id}|${pid}" class="flex-1 min-h-[38px] sm:min-h-[28px] text-left min-w-0 py-1">
-                    <span class="block truncate font-medium">${iconTxt} ${escapeHtml(pm.name)}</span>
-                    ${isCustomSplit ? `<span class="block text-[10px] opacity-80 truncate num-tabular">${fmtVND(share)}${weightVal ? ` (${weightVal} phần)` : ''}</span>` : ''}
+                <div class="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-xl border text-xs transition ${boxCls}">
+                  <button data-toggle-paid="${exp.id}|${pidAttr}" class="flex-1 min-h-[32px] sm:min-h-[26px] text-left min-w-0 py-0.5">
+                    <span class="block break-words leading-snug font-medium">${iconTxt} ${escapeHtml(pm.name)}</span>
+                    ${isCustomSplit ? `<span class="block text-[10px] opacity-80 truncate num-tabular">${fmtVND(share)}${weightVal ? ` (${escapeHtml(weightVal)} phần)` : ''}</span>` : ''}
                   </button>
                   ${actionHtml}
                 </div>
               `;
-            }).join('')}
-          </div>
+            };
+
+            const activePids = exp.participants.filter(pid => getPaymentStatus(exp, pid) !== 'paid');
+            const paidPids = exp.participants.filter(pid => getPaymentStatus(exp, pid) === 'paid');
+            const shouldCollapsePaid = exp.participants.length >= 4 && paidPids.length >= 2;
+
+            // Luôn dùng 1 cột trên điện thoại cho nhóm chưa đóng/chờ duyệt để hiện rõ TÊN ĐẦY ĐỦ cạnh nút "Duyệt CK"
+            if (!shouldCollapsePaid) {
+              return `<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-1.5 sm:gap-2">${exp.participants.map(renderParticipantTile).join('')}</div>`;
+            }
+            return `
+              ${activePids.length ? `<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-1.5 sm:gap-2">${activePids.map(renderParticipantTile).join('')}</div>` : ''}
+              <details class="mt-2 group" data-paid-details="${exp.id}"${openPaidExpenseIds.has(exp.id) ? ' open' : ''}>
+                <summary class="cursor-pointer select-none inline-flex items-center gap-1.5 text-[11px] font-semibold text-brand-700 hover:text-brand-800 px-2.5 py-1 rounded-lg bg-brand-50/70 border border-brand-200/70">
+                  <span>✓ Đã đóng (${paidPids.length}/${exp.participants.length} người)</span>
+                  <span class="text-[10px] opacity-75">• Bấm xem chi tiết</span>
+                </summary>
+                <div class="grid grid-cols-2 xl:grid-cols-3 gap-1.5 sm:gap-2 mt-2">${paidPids.map(renderParticipantTile).join('')}</div>
+              </details>
+            `;
+          })()}
         </div>
       `;
     }).join('');
+
+    listEl.querySelectorAll('details[data-paid-details]').forEach(det => {
+      det.ontoggle = () => {
+        const eid = det.dataset.paidDetails;
+        if (!eid) return;
+        if (det.open) openPaidExpenseIds.add(eid);
+        else openPaidExpenseIds.delete(eid);
+      };
+    });
 
     listEl.querySelectorAll('[data-toggle-paid]').forEach(btn => {
       btn.onclick = () => {
@@ -490,9 +718,17 @@ function renderFund() {
         }
 
         if (!exp.paidMap) exp.paidMap = {};
+        if (!exp.paidUpdatedAt) exp.paidUpdatedAt = {};
+        const nowTs = Date.now();
         exp.paidMap[pid] = !exp.paidMap[pid];
+        exp.paidUpdatedAt[pid] = nowTs;
+        if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${exp.id}|${pid}`);
         if (!exp.paidMap[pid] && exp.paymentProofs && exp.paymentProofs[pid]) {
           exp.paymentProofs[pid].status = 'reverted';
+          exp.paymentProofs[pid].updatedAt = nowTs;
+        } else if (exp.paidMap[pid] && exp.paymentProofs && exp.paymentProofs[pid]) {
+          exp.paymentProofs[pid].status = 'approved';
+          exp.paymentProofs[pid].updatedAt = nowTs;
         }
         if (exp.paidMap[pid] && exp.participants.every(id => exp.paidMap[id]) && typeof triggerConfetti === 'function') {
           triggerConfetti(btn);
@@ -515,7 +751,12 @@ function renderFund() {
         const expId = btn.dataset.deleteExp;
         const exp = state.expenses.find(e => e.id === expId);
         if (!exp) return;
+        if (!canCurrentUserDeleteExpense(exp)) {
+          showToast('Chỉ Chủ phòng, Phó phòng hoặc người tạo khoản chi mới có quyền xóa.', 'error');
+          return;
+        }
         if (!window.confirm(`Bạn có chắc muốn xóa khoản chi "${exp.title}" (${fmtVND(exp.amount)})?`)) return;
+        if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(expId);
         state.expenses = state.expenses.filter(e => e.id !== expId);
         logHistory(`Đã xóa khoản chi "${exp.title}".`);
         saveState();
@@ -526,6 +767,7 @@ function renderFund() {
   }
 
   renderNotes();
+  if (window.lucide) lucide.createIcons();
 }
 
 function renderNotes() {
@@ -585,7 +827,12 @@ function renderNotes() {
     btn.onclick = () => {
       const note = state.quickNotes.find(x => x.id === btn.dataset.delNote);
       if (!note) return;
+      if (!canCurrentUserApproveMembers() && !isMemberCurrentUser(getMember(note.buyerId))) {
+        showToast('Bạn chỉ xóa được note của mình. Hãy nhờ Chủ phòng hoặc Phó phòng xóa giúp.', 'error');
+        return;
+      }
       if (!window.confirm(`Xóa ghi chú chi vặt "${note.item}" (${fmtVND(note.amount)})?`)) return;
+      if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(btn.dataset.delNote);
       state.quickNotes = state.quickNotes.filter(x => x.id !== btn.dataset.delNote);
       saveState();
       renderAll();
@@ -652,7 +899,7 @@ function openPayQrModal(expId, debtorId) {
         ${existingProof.note ? `<p class="text-slate-700 bg-white px-3 py-2 rounded-lg border border-slate-100">${escapeHtml(existingProof.note)}</p>` : ''}
         ${existingProof.proofImage
           ? `<div class="space-y-1">
-              <img id="submittedProofImgPreview" src="${existingProof.proofImage}" alt="Ảnh biên lai chuyển khoản" class="w-full max-h-56 object-contain rounded-xl bg-white border border-slate-200 cursor-zoom-in" />
+              <img id="submittedProofImgPreview" src="${sanitizeSafeImageSrc(existingProof.proofImage)}" alt="Ảnh biên lai chuyển khoản" class="w-full max-h-56 object-contain rounded-xl bg-white border border-slate-200 cursor-zoom-in" />
               <p class="text-[10px] text-slate-400 text-center">Bấm vào ảnh để phóng to xem rõ biên lai</p>
             </div>`
           : existingProof.proofFileName
@@ -683,7 +930,9 @@ function openPayQrModal(expId, debtorId) {
     `
     : '';
 
-  const showSubmitForm = status === 'unpaid' || status === 'rejected' || (status === 'pending' && !canVerify);
+  const isDebtorUser = typeof isMemberCurrentUser === 'function' ? isMemberCurrentUser(debtor) : false;
+  const canSubmitProof = isDebtorUser || canVerify;
+  const showSubmitForm = canSubmitProof && (status === 'unpaid' || status === 'rejected' || (status === 'pending' && !canVerify));
 
   const body = document.getElementById('payQrModalBody');
   body.innerHTML = `
@@ -693,17 +942,17 @@ function openPayQrModal(expId, debtorId) {
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
         <div class="flex flex-col items-center justify-center p-4 rounded-2xl bg-slate-50 border border-slate-200 min-h-[210px]">
           ${receiver.qrImage
-            ? `<img src="${receiver.qrImage}" alt="QR ${escapeHtml(receiver.name)}" class="w-44 h-44 sm:w-48 sm:h-48 max-w-full object-contain rounded-xl bg-white border border-slate-200 p-1" />`
+            ? `<img src="${sanitizeSafeImageSrc(receiver.qrImage)}" alt="QR ${escapeHtml(receiver.name)}" class="w-44 h-44 sm:w-48 sm:h-48 max-w-full object-contain rounded-xl bg-white border border-slate-200 p-1" />`
             : `<div class="text-center space-y-2">
                 <div class="w-16 h-16 mx-auto rounded-2xl bg-slate-200/70 flex items-center justify-center text-slate-500">
                   <i data-lucide="qr-code" class="w-8 h-8"></i>
                 </div>
                 <p class="text-xs font-semibold text-slate-600">${escapeHtml(receiver.name)} chưa tải ảnh QR</p>
-                <p class="text-[11px] text-slate-400">Hãy tải ảnh mã QR ngân hàng / MoMo của người nhận lên ngay.</p>
+                <p class="text-[11px] text-slate-400">${typeof isMemberCurrentUser === 'function' && isMemberCurrentUser(receiver) ? 'Hãy tải ảnh mã QR ngân hàng / MoMo của bạn lên để mọi người quét.' : 'Nhắc ' + escapeHtml(receiver.name) + ' tải ảnh mã QR trong mục Thành viên để cả phòng cùng thấy.'}</p>
               </div>`
           }
-          ${receiver.id ? `<button type="button" id="uploadReceiverQrBtn" class="mt-3 px-3 py-2 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-xs font-semibold hover:bg-brand-100 inline-flex items-center gap-1">
-            <i data-lucide="upload" class="w-3.5 h-3.5"></i> ${receiver.qrImage ? 'Đổi ảnh QR' : 'Tải ảnh QR của ' + escapeHtml(receiver.name)}
+          ${receiver.id && typeof isMemberCurrentUser === 'function' && isMemberCurrentUser(receiver) ? `<button type="button" id="uploadReceiverQrBtn" class="mt-3 px-3 py-2 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-xs font-semibold hover:bg-brand-100 inline-flex items-center gap-1">
+            <i data-lucide="upload" class="w-3.5 h-3.5"></i> ${receiver.qrImage ? 'Đổi ảnh QR của bạn' : 'Tải ảnh QR của bạn'}
           </button>` : ''}
         </div>
 
@@ -778,7 +1027,7 @@ function openPayQrModal(expId, debtorId) {
     if (draftProofImage) {
       box.innerHTML = `
         <div class="flex items-center gap-3 p-2 rounded-xl bg-white border border-slate-200">
-          <img src="${draftProofImage}" alt="Xem trước biên lai" class="w-16 h-16 object-cover rounded-lg border border-slate-100 shrink-0" />
+          <img src="${sanitizeSafeImageSrc(draftProofImage)}" alt="Xem trước biên lai" class="w-16 h-16 object-cover rounded-lg border border-slate-100 shrink-0" />
           <div class="min-w-0">
             <p class="text-xs font-semibold text-slate-800 truncate">${escapeHtml(draftProofFileName || 'anh-bien-lai.jpg')}</p>
             <p class="text-[11px] text-emerald-700">Đã nén & sẵn sàng gửi chủ phòng</p>
@@ -864,22 +1113,38 @@ function openPayQrModal(expId, debtorId) {
     };
   }
 
+  const getLiveExp = () => (state && Array.isArray(state.expenses) ? state.expenses.find(e => e.id === expId) : null);
+
   const submitProofBtn = document.getElementById('submitTransferProofBtn');
   if (submitProofBtn) {
     submitProofBtn.onclick = () => {
+      if (!canSubmitProof) {
+        showToast('Chỉ người nợ, người nhận tiền, chủ phòng hoặc phó phòng mới được gửi thông báo chuyển khoản.', 'error');
+        return;
+      }
+      const liveExp = getLiveExp();
+      if (!liveExp) {
+        showToast('Khoản chi này vừa bị xóa hoặc không còn tồn tại.', 'error');
+        closeModal('payQrModal');
+        return;
+      }
       const noteText = (document.getElementById('payTransferNote')?.value || '').trim();
       if (!noteText && !draftProofImage && !draftProofFileName) {
         showToast('Hãy đính kèm ảnh chụp biên lai/file hoặc ghi chú chuyển khoản trước khi gửi.', 'error');
         return;
       }
-      if (!exp.paidMap) exp.paidMap = {};
-      if (!exp.paymentProofs) exp.paymentProofs = {};
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paymentProofs) liveExp.paymentProofs = {};
       const now = new Date();
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
-      const prevProof = exp.paymentProofs[debtorId];
+      const prevProof = liveExp.paymentProofs[debtorId];
       // Quan trọng: KHÔNG tự đánh dấu paidMap = true; giữ false để chờ chủ phòng duyệt
-      exp.paidMap[debtorId] = false;
-      exp.paymentProofs[debtorId] = {
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      const submitTs = Date.now();
+      liveExp.paidMap[debtorId] = false;
+      liveExp.paidUpdatedAt[debtorId] = submitTs;
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
+      liveExp.paymentProofs[debtorId] = {
         status: 'pending',
         note: noteText,
         proofImage: draftProofImage,
@@ -888,15 +1153,17 @@ function openPayQrModal(expId, debtorId) {
         submittedAt: stamp,
         submittedBy: currentUser ? currentUser.name : debtor.name,
         amount: share,
-        rejectReason: ''
+        rejectReason: '',
+        updatedAt: submitTs
       };
       if (!saveState()) {
-        if (prevProof) exp.paymentProofs[debtorId] = prevProof;
-        else delete exp.paymentProofs[debtorId];
+        if (prevProof) liveExp.paymentProofs[debtorId] = prevProof;
+        else delete liveExp.paymentProofs[debtorId];
         return;
       }
-      logHistory(`${debtor.name} gửi thông báo chuyển khoản ${fmtVND(share)} (${exp.title})${draftProofFileName ? ` kèm ${draftProofFileName}` : ''} — chờ chủ phòng duyệt.`);
+      logHistory(`${debtor.name} gửi thông báo chuyển khoản ${fmtVND(share)} (${liveExp.title})${draftProofFileName ? ` kèm ${draftProofFileName}` : ''} — chờ chủ phòng duyệt.`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast('Đã gửi thông báo chuyển khoản kèm biên lai! Đang chờ chủ phòng xác nhận.', 'success');
@@ -906,11 +1173,17 @@ function openPayQrModal(expId, debtorId) {
   const cancelPendingBtn = document.getElementById('cancelPendingProofBtn');
   if (cancelPendingBtn) {
     cancelPendingBtn.onclick = () => {
-      if (exp.paymentProofs) delete exp.paymentProofs[debtorId];
-      if (!exp.paidMap) exp.paidMap = {};
-      exp.paidMap[debtorId] = false;
-      logHistory(`${debtor.name} đã hủy thông báo chuyển khoản cho "${exp.title}".`);
+      const liveExp = getLiveExp();
+      if (!liveExp) { closeModal('payQrModal'); return; }
+      if (liveExp.paymentProofs) delete liveExp.paymentProofs[debtorId];
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      liveExp.paidMap[debtorId] = false;
+      liveExp.paidUpdatedAt[debtorId] = Date.now();
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
+      logHistory(`${debtor.name} đã hủy thông báo chuyển khoản cho "${liveExp.title}".`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast('Đã hủy thông báo chuyển khoản.', 'dark');
@@ -920,19 +1193,27 @@ function openPayQrModal(expId, debtorId) {
   const approveBtn = document.getElementById('approveTransferBtn');
   if (approveBtn) {
     approveBtn.onclick = () => {
-      if (!exp.paidMap) exp.paidMap = {};
-      exp.paidMap[debtorId] = true;
+      const liveExp = getLiveExp();
+      if (!liveExp) { closeModal('payQrModal'); return; }
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      const approveTs = Date.now();
+      liveExp.paidMap[debtorId] = true;
+      liveExp.paidUpdatedAt[debtorId] = approveTs;
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       const now = new Date();
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
-      if (exp.paymentProofs && exp.paymentProofs[debtorId]) {
-        exp.paymentProofs[debtorId].status = 'approved';
-        exp.paymentProofs[debtorId].reviewedAt = stamp;
-        exp.paymentProofs[debtorId].reviewedBy = currentUser ? currentUser.name : receiver.name;
-        exp.paymentProofs[debtorId].rejectReason = '';
+      if (liveExp.paymentProofs && liveExp.paymentProofs[debtorId]) {
+        liveExp.paymentProofs[debtorId].status = 'approved';
+        liveExp.paymentProofs[debtorId].reviewedAt = stamp;
+        liveExp.paymentProofs[debtorId].reviewedBy = currentUser ? currentUser.name : receiver.name;
+        liveExp.paymentProofs[debtorId].rejectReason = '';
+        liveExp.paymentProofs[debtorId].updatedAt = approveTs;
       }
       if (typeof triggerConfetti === 'function') triggerConfetti();
-      logHistory(`Chủ phòng xác nhận đã nhận ${fmtVND(share)} từ ${debtor.name} (${exp.title}).`);
+      logHistory(`Chủ phòng xác nhận đã nhận ${fmtVND(share)} từ ${debtor.name} (${liveExp.title}).`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast(`Đã xác nhận ${debtor.name} hoàn tất đóng tiền!`, 'success');
@@ -942,15 +1223,23 @@ function openPayQrModal(expId, debtorId) {
   const rejectBtn = document.getElementById('rejectTransferBtn');
   if (rejectBtn) {
     rejectBtn.onclick = () => {
+      const liveExp = getLiveExp();
+      if (!liveExp) { closeModal('payQrModal'); return; }
       const reason = (document.getElementById('rejectReasonInput')?.value || '').trim() || 'Chưa nhận được tiền trong tài khoản.';
-      if (!exp.paidMap) exp.paidMap = {};
-      exp.paidMap[debtorId] = false;
-      if (!exp.paymentProofs) exp.paymentProofs = {};
-      if (!exp.paymentProofs[debtorId]) exp.paymentProofs[debtorId] = {};
-      exp.paymentProofs[debtorId].status = 'rejected';
-      exp.paymentProofs[debtorId].rejectReason = reason;
-      logHistory(`Chủ phòng từ chối thông báo CK của ${debtor.name} (${exp.title}): ${reason}`);
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      const rejectTs = Date.now();
+      liveExp.paidMap[debtorId] = false;
+      liveExp.paidUpdatedAt[debtorId] = rejectTs;
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
+      if (!liveExp.paymentProofs) liveExp.paymentProofs = {};
+      if (!liveExp.paymentProofs[debtorId]) liveExp.paymentProofs[debtorId] = {};
+      liveExp.paymentProofs[debtorId].status = 'rejected';
+      liveExp.paymentProofs[debtorId].rejectReason = reason;
+      liveExp.paymentProofs[debtorId].updatedAt = rejectTs;
+      logHistory(`Chủ phòng từ chối thông báo CK của ${debtor.name} (${liveExp.title}): ${reason}`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast(`Đã báo chưa nhận được tiền cho ${debtor.name}.`, 'dark');
@@ -960,19 +1249,27 @@ function openPayQrModal(expId, debtorId) {
   const directPaidBtn = document.getElementById('ownerDirectMarkPaidBtn');
   if (directPaidBtn) {
     directPaidBtn.onclick = () => {
-      if (!exp.paidMap) exp.paidMap = {};
-      exp.paidMap[debtorId] = true;
+      const liveExp = getLiveExp();
+      if (!liveExp) { closeModal('payQrModal'); return; }
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      const directTs = Date.now();
+      liveExp.paidMap[debtorId] = true;
+      liveExp.paidUpdatedAt[debtorId] = directTs;
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       const now = new Date();
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
-      if (!exp.paymentProofs) exp.paymentProofs = {};
-      if (exp.paymentProofs[debtorId]) {
-        exp.paymentProofs[debtorId].status = 'approved';
-        exp.paymentProofs[debtorId].reviewedAt = stamp;
-        exp.paymentProofs[debtorId].reviewedBy = currentUser ? currentUser.name : receiver.name;
+      if (!liveExp.paymentProofs) liveExp.paymentProofs = {};
+      if (liveExp.paymentProofs[debtorId]) {
+        liveExp.paymentProofs[debtorId].status = 'approved';
+        liveExp.paymentProofs[debtorId].reviewedAt = stamp;
+        liveExp.paymentProofs[debtorId].reviewedBy = currentUser ? currentUser.name : receiver.name;
+        liveExp.paymentProofs[debtorId].updatedAt = directTs;
       }
       if (typeof triggerConfetti === 'function') triggerConfetti();
-      logHistory(`Chủ phòng xác nhận trực tiếp ${debtor.name} đã đóng ${fmtVND(share)} (${exp.title}).`);
+      logHistory(`Chủ phòng xác nhận trực tiếp ${debtor.name} đã đóng ${fmtVND(share)} (${liveExp.title}).`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast(`Đã đánh dấu ${debtor.name} đã đóng tiền!`, 'success');
@@ -982,13 +1279,21 @@ function openPayQrModal(expId, debtorId) {
   const revertPaidBtn = document.getElementById('ownerRevertPaidBtn');
   if (revertPaidBtn) {
     revertPaidBtn.onclick = () => {
-      if (!exp.paidMap) exp.paidMap = {};
-      exp.paidMap[debtorId] = false;
-      if (exp.paymentProofs && exp.paymentProofs[debtorId]) {
-        exp.paymentProofs[debtorId].status = 'reverted';
+      const liveExp = getLiveExp();
+      if (!liveExp) { closeModal('payQrModal'); return; }
+      if (!liveExp.paidMap) liveExp.paidMap = {};
+      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
+      const revertTs = Date.now();
+      liveExp.paidMap[debtorId] = false;
+      liveExp.paidUpdatedAt[debtorId] = revertTs;
+      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
+      if (liveExp.paymentProofs && liveExp.paymentProofs[debtorId]) {
+        liveExp.paymentProofs[debtorId].status = 'reverted';
+        liveExp.paymentProofs[debtorId].updatedAt = revertTs;
       }
-      logHistory(`Chủ phòng chuyển khoản "${exp.title}" của ${debtor.name} về Chưa đóng.`);
+      logHistory(`Chủ phòng chuyển khoản "${liveExp.title}" của ${debtor.name} về Chưa đóng.`);
       saveState();
+      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
       showToast('Đã chuyển về Chưa đóng.', 'dark');
@@ -1029,7 +1334,7 @@ function initFundEvents() {
     const buyerId = document.getElementById('noteBuyerSelect').value;
     const buyerName = buyerId ? getMember(buyerId).name : (currentUser ? currentUser.name : 'Thành viên');
     const item = document.getElementById('noteItemInput').value.trim();
-    const amount = Math.round(Number(document.getElementById('noteAmountInput').value));
+    const amount = parseMoneyInput(document.getElementById('noteAmountInput').value);
     if (!item) {
       showToast('Vui lòng nhập tên món chi vặt.', 'error');
       return;

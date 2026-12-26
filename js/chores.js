@@ -25,7 +25,15 @@ function buildSmartSchedule(members, tasks, useAI = true, existingByKey = null) 
   });
 
   const result = [];
-  let rrCursor = 0;
+  let rrCursor = (typeof state !== 'undefined' && state && Number.isInteger(state.choreRrCursor) && state.choreRrCursor >= 0)
+    ? state.choreRrCursor
+    : 0;
+  // Nếu đã có lịch trước đó, nối tiếp ngay sau người trực gần nhất để không quay về người đầu tiên
+  const existingVals = Object.values(existingMap).filter(Boolean).sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  if (existingVals.length) {
+    const lastIdx = members.findIndex(m => m.id === existingVals[0].memberId);
+    if (lastIdx >= 0) rrCursor = (lastIdx + 1) % members.length;
+  }
 
   for (let i = 0; i < 7; i++) {
     const dateStr = isoDate(i);
@@ -94,23 +102,40 @@ function buildSmartSchedule(members, tasks, useAI = true, existingByKey = null) 
         }
       }
 
-      let chosen = availableMembers[rrCursor % availableMembers.length];
+      // Xoay vòng công bằng theo danh sách thành viên (bỏ qua người bận thứ đó)
+      let chosen = availableMembers[0];
+      for (let step = 0; step < members.length; step++) {
+        const cand = members[(rrCursor + step) % members.length];
+        if (availableMembers.some(a => a.id === cand.id)) {
+          chosen = cand;
+          if (!useAI) rrCursor = (rrCursor + step + 1) % members.length;
+          break;
+        }
+      }
       if (useAI) {
-        let best = availableMembers[0];
+        // Xoay vòng thứ tự xét bắt đầu từ rrCursor để tuần sau ưu tiên người chưa trực tuần trước
+        const rotatedAvail = [];
+        for (let step = 0; step < members.length; step++) {
+          const cand = members[(rrCursor + step) % members.length];
+          if (availableMembers.some(a => a.id === cand.id)) rotatedAvail.push(cand);
+        }
+        let best = rotatedAvail[0] || availableMembers[0];
         let bestPenalty = Infinity;
-        availableMembers.forEach(m => {
-          const sameDayPenalty = (assignedCountOnDay[dateStr][m.id] || 0) * 14;
+        rotatedAvail.forEach(m => {
+          // Ưu tiên số lượt trực ít nhất trước để mọi thành viên đều có lượt khi đủ việc
+          const turnPenalty = assignCount[m.id] * 100;
+          const sameDayPenalty = (assignedCountOnDay[dateStr][m.id] || 0) * 20;
           const consecPenalty = lastAssignedDay[m.id] === i - 1 ? 6 : 0;
-          const loadPenalty = loadScore[m.id] * 1.5 + assignCount[m.id] * 1.1;
-          const total = sameDayPenalty + consecPenalty + loadPenalty;
+          const loadPenalty = loadScore[m.id] * 1.5;
+          const total = turnPenalty + sameDayPenalty + consecPenalty + loadPenalty;
           if (total < bestPenalty) {
             bestPenalty = total;
             best = m;
           }
         });
         chosen = best;
-      } else {
-        rrCursor++;
+        const chosenIdx = members.findIndex(m => m.id === chosen.id);
+        if (chosenIdx >= 0) rrCursor = (chosenIdx + 1) % members.length;
       }
 
       loadScore[chosen.id] += task.weight;
@@ -133,13 +158,16 @@ function buildSmartSchedule(members, tasks, useAI = true, existingByKey = null) 
     }
   }
 
+  if (typeof state !== 'undefined' && state && members.length) {
+    state.choreRrCursor = rrCursor % members.length;
+  }
   return result;
 }
 
 /**
  * Tự động đồng bộ lịch trực nhật 7 ngày tới theo cấu hình Thứ của từng công việc & ngày bận.
  */
-function ensureChoreScheduleFresh(forceRebuild = false) {
+function ensureChoreScheduleFresh(forceRebuild = false, keepCommitted = false) {
   if (!state.members.length || !state.tasks.length) {
     if (state.schedule.length) {
       state.schedule = [];
@@ -156,7 +184,7 @@ function ensureChoreScheduleFresh(forceRebuild = false) {
   (state.schedule || []).forEach(item => {
     if (item && windowSet.has(item.date)) {
       const key = `${item.date}|${item.taskId || item.id}`;
-      if (!forceRebuild || item.done) {
+      if (!forceRebuild || item.done || (keepCommitted && (item.reminded || item.date === windowDates[0]))) {
         existingByKey[key] = item;
       }
     }
@@ -179,7 +207,8 @@ function ensureChoreScheduleFresh(forceRebuild = false) {
 }
 
 function syncScheduleAfterChange() {
-  ensureChoreScheduleFresh(true);
+  // Thêm/xóa người hoặc việc: giữ ca hôm nay và ca đã nhắc, chỉ xếp lại các ca còn lại
+  ensureChoreScheduleFresh(true, true);
 }
 
 function renderChores() {
@@ -215,11 +244,18 @@ function renderChores() {
         const dow = Number(dowStr);
         const m = state.members.find(x => x.id === mid);
         if (!m) return;
+        if (!canCurrentUserApproveMembers() && !isMemberCurrentUser(m)) {
+          showToast('Bạn chỉ sửa được ngày bận của mình. Chủ phòng hoặc Phó phòng mới sửa hộ được.', 'error');
+          return;
+        }
         if (!Array.isArray(m.busyDays)) m.busyDays = [];
         if (m.busyDays.includes(dow)) m.busyDays = m.busyDays.filter(x => x !== dow);
         else m.busyDays.push(dow);
+        m.busyDaysUpdatedAt = Date.now();
+        if (typeof markRoomDirty === 'function') markRoomDirty('memberBusy', m.id);
+        if (typeof stampRoomMeta === 'function') stampRoomMeta('scheduleGen');
         saveState();
-        ensureChoreScheduleFresh(true);
+        ensureChoreScheduleFresh(false);
         renderAll();
         showToast(`Đã cập nhật ngày bận của ${m.name} và tự động xếp lại lịch!`, 'success');
       };
@@ -315,6 +351,8 @@ function renderChores() {
       const item = state.schedule.find(s => s.id === btn.dataset.doneItem);
       if (!item) return;
       item.done = !item.done;
+      item.updatedAt = Date.now();
+      if (typeof markRoomDirty === 'function') markRoomDirty('scheduleKeys', `${item.date}|${item.taskId || item.taskName || item.id}`);
       if (item.done && typeof triggerConfetti === 'function') triggerConfetti(ev.currentTarget);
       logHistory(`${getMember(item.memberId).name} ${item.done ? 'hoàn thành' : 'mở lại'} việc "${item.taskName}".`);
       saveState();
@@ -345,6 +383,7 @@ function initChoresEvents() {
       return;
     }
     state.aiOptimized = false;
+    if (typeof stampRoomMeta === 'function') { stampRoomMeta('aiOptimized'); stampRoomMeta('scheduleGen'); }
     ensureChoreScheduleFresh(true);
     renderAll();
     showToast('Đã xoay vòng lịch trực nhật theo các thứ đã cấu hình!', 'dark');
@@ -356,6 +395,7 @@ function initChoresEvents() {
       return;
     }
     state.aiOptimized = true;
+    if (typeof stampRoomMeta === 'function') { stampRoomMeta('aiOptimized'); stampRoomMeta('scheduleGen'); }
     ensureChoreScheduleFresh(true);
     renderAll();
     showToast('AI đã tối ưu lịch trực nhật theo thứ & bỏ trống ngày không có người rảnh!', 'success');

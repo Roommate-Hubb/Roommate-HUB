@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>RoomMate Hub – Quản Lý Quỹ Phòng, Đi Chơi & Trực Nhật AI</title>
   <link rel="icon" type="image/jpeg" href="assets/logo.jpg" />
   <link rel="apple-touch-icon" href="assets/logo.jpg" />
@@ -34,7 +34,7 @@
       }
     };
   </script>
-  <link rel="stylesheet" href="css/styles.css" />
+  <link rel="stylesheet" href="css/styles.css?v=49-1" />
   <link rel="stylesheet" href="css/motion.css" />
   <link rel="stylesheet" href="css/classic-theme.css" />
   <link rel="stylesheet" href="css/graffiti-auth.css" />
@@ -59,7 +59,7 @@
 
           <p class="auth-showcase-kicker">Gọn gàng • Minh bạch • Nhẹ nhàng</p>
           <h2 class="auth-showcase-title">Giữ nhà chung luôn ngăn nắp như một cuốn sổ tay.</h2>
-          <p class="auth-showcase-desc">Quản lý quỹ phòng, ghi chú chi vặt hằng ngày, chia tiền đi chơi và nhắc lịch trực nhật — tất cả trong một không gian cổ điển, dễ dùng.</p>
+          <p class="auth-showcase-desc">Quản lý quỹ phòng, ghi chú chi vặt hằng ngày, chia tiền đi chơi và nhắc lịch trực nhật — tất cả đồng bộ thời gian thực trên mọi thiết bị.</p>
 
           <div class="auth-showcase-list">
             <div class="auth-showcase-item">
@@ -73,7 +73,7 @@
               <div class="auth-showcase-icon"><i data-lucide="qr-code" class="w-3.5 h-3.5"></i></div>
               <div>
                 <p class="font-semibold text-white/95">Mời phòng bằng mã & QR</p>
-                <p class="text-[11.5px] text-white/65">Đồng bộ qua Google Sheet để vào chung từ nhiều máy.</p>
+                <p class="text-[11.5px] text-white/65">Đồng bộ đám mây tức thì để cả phòng dùng chung trên nhiều máy.</p>
               </div>
             </div>
             <div class="auth-showcase-item">
@@ -87,7 +87,7 @@
         </div>
 
         <div class="auth-showcase-footer">
-          <span>Phiên bản giao diện cổ điển</span>
+          <span>Quản lý phòng trọ thông minh</span>
           <span>RoomMate Hub</span>
         </div>
       </aside>
@@ -126,7 +126,7 @@
           </div>
         </div>
         <div class="flex items-center justify-end text-xs">
-          <button type="button" id="openForgotBtn" class="font-semibold text-brand-700 hover:underline">Quên mật khẩu?</button>
+          <button type="button" id="openForgotBtn" class="min-h-[38px] px-2.5 py-1.5 rounded-lg inline-flex items-center font-semibold text-brand-700 hover:bg-brand-50 hover:underline transition">Quên mật khẩu?</button>
         </div>
         <button type="submit" class="btn-primary w-full py-2.5 rounded-xl text-sm font-semibold shadow-sm">Đăng nhập vào ứng dụng</button>
       </form>
@@ -389,6 +389,7 @@
       <!-- Panels Container -->
       <main class="flex-1 w-full min-w-0 max-w-6xl mx-auto px-3 sm:px-4 lg:px-8 py-4 sm:py-5 safe-pb">
         <!-- 1. DASHBOARD -->
+        <div id="pendingJoinStatusBanner" class="hidden mb-4"></div>
         <section id="tab-dashboard" class="tab-panel active space-y-5">
           <!-- Classic Ambient Effect Switcher -->
           <div class="ambient-bar">
@@ -468,14 +469,14 @@
             <div class="card p-4 lg:p-5">
               <div class="flex items-center justify-between mb-3">
                 <h3 class="text-sm font-bold text-slate-900">Khoản cần thu nhanh (QR)</h3>
-                <button data-goto="fund" class="text-xs font-semibold text-brand-600 hover:underline">Tất cả</button>
+                <button data-goto="fund" class="min-h-[38px] px-2.5 py-1.5 rounded-lg inline-flex items-center text-xs font-semibold text-brand-700 hover:bg-brand-50 hover:underline transition">Tất cả</button>
               </div>
               <div id="dashboardUnpaidList" class="space-y-2.5"></div>
             </div>
             <div class="card p-4 lg:p-5">
               <div class="flex items-center justify-between mb-3">
                 <h3 class="text-sm font-bold text-slate-900">Lịch trực nhật sắp tới</h3>
-                <button data-goto="chores" class="text-xs font-semibold text-brand-600 hover:underline">Xem lịch</button>
+                <button data-goto="chores" class="min-h-[38px] px-2.5 py-1.5 rounded-lg inline-flex items-center text-xs font-semibold text-brand-700 hover:bg-brand-50 hover:underline transition">Xem lịch</button>
               </div>
               <div id="dashboardChoresList" class="space-y-2.5"></div>
             </div>
@@ -498,8 +499,8 @@
           <!-- Sub-panel: Expenses -->
           <div id="fundExpensesPanel" class="space-y-4">
             <div class="card p-4 flex flex-wrap items-center gap-2">
-              <select id="fundMonthFilter" class="flex-1 sm:flex-none min-w-[152px] px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white focus:outline-none focus:ring-2 focus:ring-brand-500"></select>
-              <select id="fundCategoryFilter" class="flex-1 sm:flex-none min-w-[130px] px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white focus:outline-none focus:ring-2 focus:ring-brand-500">
+              <select id="fundMonthFilter" class="w-full sm:w-auto sm:min-w-[168px] min-h-[38px] px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white focus:outline-none focus:ring-2 focus:ring-brand-500"></select>
+              <select id="fundCategoryFilter" class="w-full sm:w-auto sm:min-w-[160px] min-h-[38px] px-3 py-2 rounded-xl border border-slate-200 text-xs font-medium bg-white focus:outline-none focus:ring-2 focus:ring-brand-500">
                 <option value="all">Tất cả danh mục</option>
                 <option value="Quỹ phòng">Quỹ phòng</option>
                 <option value="Điện">Điện</option>
@@ -545,7 +546,7 @@
                 <form id="noteManualForm" novalidate class="grid grid-cols-1 sm:grid-cols-4 gap-2">
                   <select id="noteBuyerSelect" class="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white"></select>
                   <input id="noteItemInput" type="text" required placeholder="Mua gì? (VD: rau, hành, đá)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
-                  <input id="noteAmountInput" type="number" required min="1" max="1000000000" step="1" placeholder="Số tiền (VNĐ)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                  <input id="noteAmountInput" type="text" inputmode="numeric" required placeholder="Số tiền (VD: 50.000)" class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
                   <button type="submit" class="px-3 py-2 rounded-xl border border-brand-200 bg-brand-50 text-brand-700 text-xs font-semibold hover:bg-brand-100">+ Thêm Note</button>
                 </form>
               </div>
@@ -630,7 +631,7 @@
         <section id="tab-roomchat" class="tab-panel space-y-4">
           <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
             <!-- Main Room Chat Thread -->
-            <div class="lg:col-span-2 card flex flex-col h-[calc(100dvh-185px)] min-h-[520px] max-h-[760px] min-w-0 overflow-hidden">
+            <div class="rmh-roomchat-shell lg:col-span-2 card flex flex-col h-[calc(100dvh-175px)] min-h-[280px] sm:min-h-[420px] lg:min-h-[520px] max-h-[760px] min-w-0 overflow-hidden">
               <!-- Chat Header -->
               <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
                 <div class="flex items-center gap-2.5 min-w-0">
@@ -703,7 +704,7 @@
                 <div class="p-3 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-2">
                   <p class="text-xs font-bold text-slate-900">Số tiền cần đóng</p>
                   <p id="rcSideFundSummary" class="text-[11px] text-slate-600 leading-relaxed"></p>
-                  <button type="button" id="rcSideReportFundBtn" class="w-full min-h-[38px] py-2 px-3 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600 transition inline-flex items-center justify-center gap-1.5">
+                  <button type="button" id="rcSideReportFundBtn" class="w-full min-h-[38px] py-2 px-3 rounded-xl bg-amber-700 text-white text-xs font-bold hover:bg-amber-800 shadow-sm transition inline-flex items-center justify-center gap-1.5">
                     <i data-lucide="wallet" class="w-3.5 h-3.5" aria-hidden="true"></i> Đăng báo cáo tiền quỹ
                   </button>
                 </div>
@@ -745,7 +746,7 @@
         <section id="tab-ai" class="tab-panel space-y-4">
           <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <!-- AI Finance Analysis Card -->
-            <div class="lg:col-span-2 card p-4 lg:p-5 space-y-4">
+            <div class="order-2 lg:order-1 lg:col-span-2 card p-4 lg:p-5 space-y-4">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5">
                   <div class="w-9 h-9 rounded-xl bg-brand-600 text-white flex items-center justify-center">
@@ -784,7 +785,7 @@
             </div>
 
             <!-- Interactive AI Chatbox -->
-            <div class="card flex flex-col h-[460px] lg:h-[600px] min-w-0 overflow-hidden">
+            <div class="order-1 lg:order-2 card flex flex-col h-[420px] lg:h-[600px] min-w-0 overflow-hidden">
               <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/70 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2 min-w-0">
                   <div class="w-7 h-7 rounded-lg bg-brand-600 text-white flex items-center justify-center shrink-0">
@@ -1205,7 +1206,7 @@
 
   <!-- Mobile Bottom Navigation -->
   <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.06)] rmh-mobile-nav-wrap" id="mobileNav" aria-label="Điều hướng chính">
-    <div class="flex overflow-x-auto scrollbar-hide snap-x gap-1 px-2 pt-1.5 safe-nav-pb pr-8">
+    <div id="mobileNavScroll" class="flex overflow-x-auto scrollbar-hide snap-x gap-1 px-2 pt-1.5 safe-nav-pb pr-12">
       <button data-tab="dashboard" class="mnav-btn shrink-0 snap-start min-w-[62px] flex flex-col items-center justify-center py-1.5 px-2 rounded-lg text-[10px] font-medium whitespace-nowrap">
         <i data-lucide="layout-dashboard" class="w-4 h-4 mb-0.5"></i> Tổng quan
       </button>
@@ -1238,6 +1239,11 @@
         <i data-lucide="shield-check" class="w-4 h-4 mb-0.5"></i> Admin
       </button>
     </div>
+      <button type="button" id="mobileNavSwipeHint" aria-label="Vuốt sang phải để xem thêm mục" class="absolute right-0 top-0 bottom-0 px-2 flex items-center justify-end bg-gradient-to-l from-white via-white/95 to-transparent text-brand-700 transition-opacity duration-200">
+      <span class="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-brand-50 border border-brand-200 text-[10px] font-bold shadow-xs">
+        <i data-lucide="chevron-right" class="w-3.5 h-3.5"></i>
+      </span>
+    </button>
   </nav>
 
   <!-- Toast Notification -->
@@ -1251,27 +1257,27 @@
   <input id="bgFileInput" type="file" accept="image/*" class="hidden" />
 
     <!-- Modular JavaScript Files (Each feature separated cleanly) -->
-  <script src="js/config.js"></script>
-  <script src="js/ai-skill.js"></script>
-  <script src="js/utils.js"></script>
-  <script src="js/motion.js"></script>
-  <script src="js/state.js"></script>
-  <script src="js/theme.js"></script>
-  <script src="js/auth.js"></script>
-  <script src="js/chores.js"></script>
-  <script src="js/fund.js"></script>
-  <script src="js/trips.js"></script>
-  <script src="js/ai.js"></script>
-  <script src="js/roomchat.js"></script>
-  <script src="js/dashboard.js"></script>
-  <script src="js/zalo.js"></script>
-  <script src="js/stats.js"></script>
-  <script src="js/feedback.js"></script>
-  <script src="js/modals-templates.js"></script>
-  <script src="js/modals.js"></script>
-  <script src="js/mobile-ux.js"></script>
-  <script src="js/ambient.js"></script>
-  <script src="js/admin.js"></script>
-  <script src="js/app.js"></script>
+  <script src="js/config.js?v=49-1"></script>
+  <script src="js/ai-skill.js?v=49-1"></script>
+  <script src="js/utils.js?v=49-1"></script>
+  <script src="js/motion.js?v=49-1"></script>
+  <script src="js/state.js?v=49-1"></script>
+  <script src="js/theme.js?v=49-1"></script>
+  <script src="js/auth.js?v=49-1"></script>
+  <script src="js/chores.js?v=49-1"></script>
+  <script src="js/fund.js?v=49-1"></script>
+  <script src="js/trips.js?v=49-1"></script>
+  <script src="js/ai.js?v=49-1"></script>
+  <script src="js/roomchat.js?v=49-1"></script>
+  <script src="js/dashboard.js?v=49-1"></script>
+  <script src="js/zalo.js?v=49-1"></script>
+  <script src="js/stats.js?v=49-1"></script>
+  <script src="js/feedback.js?v=49-1"></script>
+  <script src="js/modals-templates.js?v=49-1"></script>
+  <script src="js/modals.js?v=49-1"></script>
+  <script src="js/mobile-ux.js?v=49-1"></script>
+  <script src="js/ambient.js?v=49-1"></script>
+  <script src="js/admin.js?v=49-1"></script>
+  <script src="js/app.js?v=49-1"></script>
 </body>
 </html>

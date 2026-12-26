@@ -477,6 +477,16 @@
   transform: rotate(-1deg);
 }
 
+#authScreen #pwRulesBox p,
+#authScreen #pwRulesBox #pwStrengthLabel,
+#authScreen #pwRulesBox .pw-rule {
+  color: #e2e8f0 !important;
+}
+
+#authScreen #pwRulesBox .pw-rule.passed {
+  color: #39ff14 !important;
+}
+
 #authScreen #forgotStep2Hint {
   background: #121218 !important;
   border: 2px solid #00f0ff !important;

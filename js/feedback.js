@@ -49,9 +49,8 @@ function getFeedbackAdminConfig() {
 
 function isCurrentUserFeedbackOwner() {
   if (!currentUser) return false;
-  const admin = getFeedbackAdminConfig();
-  if (!admin.ownerPhone) return true;
-  return normalizePhone(currentUser.phone) === admin.ownerPhone;
+  if (typeof isCurrentUserRoomOwner === 'function') return isCurrentUserRoomOwner();
+  return false;
 }
 
 function lockFeedbackAdmin(shouldRender = true) {
@@ -240,6 +239,7 @@ function renderFeedbackAdminSection() {
       listEl.querySelectorAll('[data-del-fb]').forEach(btn => {
         btn.onclick = () => {
           if (!window.confirm('Xóa phản hồi này khỏi hộp thư?')) return;
+          if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(btn.dataset.delFb);
           state.feedbacks = state.feedbacks.filter(x => x.id !== btn.dataset.delFb);
           saveState();
           renderFeedbackAdminSection();
@@ -311,8 +311,8 @@ async function deliverPrivateFeedbackToOwner(fb) {
         typeCode: fb.type,
         type: (FB_TYPE_META[fb.type] || FB_TYPE_META.review).label,
         rating: `${fb.rating}/5 ★`,
-        author: fb.author,
-        senderPhone: fb.senderPhone || '',
+        author: fb.anonymous ? 'Ẩn danh' : (fb.author || 'Ẩn danh'),
+        senderPhone: fb.anonymous ? '' : (fb.senderPhone || ''),
         feature: fb.feature,
         content: fb.content,
         createdAt: fb.createdAt
@@ -353,7 +353,7 @@ function buildGoogleAppsScriptFeedbackSnippet() {
       if (sheet.getLastRow() === 0) {
         sheet.appendRow(['Thời gian gửi', 'Ngày', 'Mã phòng', 'Phòng', 'Đánh giá', 'Người gửi', 'SĐT', 'Mục liên quan', 'Nội dung chi tiết', 'Trạng thái']);
       }
-      var safe = function(v) { var s = String(v || ''); return /^[\s]*[=+\-@\t\r]/.test(s) ? "'" + s : s; };
+      var safe = function(v) { var s = String(v || ''); return /^[\\s]*[=+\\-@\\t\\r]/.test(s) ? "'" + s : s; };
       var nowStr = Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm:ss');
       sheet.appendRow([
         nowStr, safe(data.createdAt), safe(data.roomCode), safe(data.room),
@@ -566,7 +566,9 @@ function initFeedbackEvents() {
 
   document.getElementById('feedbackForm').onsubmit = async (e) => {
     e.preventDefault();
-    const author = document.getElementById('fbAuthor').value.trim() || 'Ẩn danh';
+    const rawAuthor = document.getElementById('fbAuthor').value.trim();
+    const isAnonymous = !rawAuthor || /^(ẩn danh|an danh|anonymous)$/i.test(rawAuthor);
+    const author = isAnonymous ? 'Ẩn danh' : rawAuthor;
     const feature = document.getElementById('fbFeature').value;
     const content = document.getElementById('fbContent').value.trim();
     if (!content) {
@@ -587,7 +589,8 @@ function initFeedbackEvents() {
       type: fbSelectedType,
       rating: fbSelectedRating,
       author,
-      senderPhone: currentUser ? currentUser.phone : '',
+      anonymous: isAnonymous,
+      senderPhone: isAnonymous ? '' : (currentUser ? currentUser.phone : ''),
       feature,
       content,
       status: 'Mới',

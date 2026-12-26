@@ -120,6 +120,30 @@ function normalizeRoomState(parsed, ownerUser = null) {
   if (!parsed || !Array.isArray(parsed.members) || !Array.isArray(parsed.expenses)) {
     return createDefaultState(ownerUser);
   }
+  // Mã (id) được chèn thẳng vào thuộc tính HTML ở nhiều màn hình. Mã do app sinh ra không bao giờ có < > " ' &
+  const dropUnsafeIds = arr => (Array.isArray(arr) ? arr.filter(x => !/[<>"'&]/.test(String((x && x.id) || ''))) : arr);
+  ['members', 'expenses', 'quickNotes', 'trips', 'tasks', 'schedule', 'feedbacks', 'joinRequests'].forEach(k => {
+    parsed[k] = dropUnsafeIds(parsed[k]);
+  });
+  (Array.isArray(parsed.trips) ? parsed.trips : []).forEach(tr => {
+    if (!tr) return;
+    tr.expenses = dropUnsafeIds(tr.expenses);
+    tr.payments = dropUnsafeIds(tr.payments);
+  });
+  // Mã người tham gia khoản chi và số phần chia cũng được chèn vào trang: chỉ giữ mã sạch và giá trị là số
+  const isSafeKey = v => !/[<>"'&]/.test(String(v ?? ''));
+  const numbersOnly = obj => Object.fromEntries(Object.entries(obj).filter(
+    ([k, v]) => isSafeKey(k) && (typeof v === 'number' || typeof v === 'string') && Number.isFinite(Number(v))
+  ));
+  parsed.expenses = parsed.expenses.map(ex => {
+    if (!ex || typeof ex !== 'object') return ex;
+    const next = { ...ex };
+    if (Array.isArray(ex.participants)) next.participants = ex.participants.filter(isSafeKey);
+    ['splitWeights', 'customShares'].forEach(k => {
+      if (ex[k] && typeof ex[k] === 'object') next[k] = numbersOnly(ex[k]);
+    });
+    return next;
+  });
   if (!parsed.roomName) parsed.roomName = 'Phòng của tôi';
   if (!parsed.roomCode) parsed.roomCode = generateRoomCode();
   if (!parsed.ownerMemberId && Array.isArray(parsed.members) && parsed.members.length) {
@@ -153,6 +177,8 @@ function normalizeRoomState(parsed, ownerUser = null) {
   }
   if (!Array.isArray(parsed.history)) parsed.history = [];
   if (typeof parsed.deputyMemberId !== 'string') parsed.deputyMemberId = '';
+  if (typeof parsed.requireJoinApproval !== 'boolean') parsed.requireJoinApproval = true;
+  if (!Array.isArray(parsed.joinRequests)) parsed.joinRequests = [];
   if (parsed.deputyMemberId && (parsed.deputyMemberId === parsed.ownerMemberId || !parsed.members.some(m => m.id === parsed.deputyMemberId))) {
     parsed.deputyMemberId = '';
   }
@@ -270,6 +296,8 @@ function createDefaultState(ownerUser = null, forcedCode = '') {
     version: 0,
     ownerMemberId: members[0] ? members[0].id : '',
     deputyMemberId: '',
+    requireJoinApproval: true,
+    joinRequests: [],
     monthlyBudget: 1500000,
     paymentDueDay: 5,
     webhookUrl: (typeof APPS_SCRIPT_URL !== 'undefined' ? APPS_SCRIPT_URL.trim() : ''),
@@ -352,18 +380,226 @@ function loadState() {
 }
 
 let cloudSyncTimer = null;
+// Cờ "phòng này còn thay đổi chưa gửi" lưu RIÊNG THEO PHÒNG: <khóa gốc>::<MÃ PHÒNG>
+const PENDING_SYNC_KEY = 'rmh_pending_cloud_sync_v1';
+function getActiveRoomCodeForSync() {
+  if (typeof state !== 'undefined' && state && state.roomCode) return String(state.roomCode).toUpperCase();
+  if (typeof currentUser !== 'undefined' && currentUser && currentUser.roomCode) return String(currentUser.roomCode).toUpperCase();
+  return '';
+}
+function markCloudSyncPending(flag, roomCode = getActiveRoomCodeForSync()) {
+  if (!roomCode) return;
+  try {
+    const key = `${PENDING_SYNC_KEY}::${roomCode}`;
+    if (flag) localStorage.setItem(key, '1');
+    else localStorage.removeItem(key);
+  } catch {}
+}
+function isCloudSyncFlagged(roomCode = getActiveRoomCodeForSync()) {
+  if (!roomCode) return false;
+  try {
+    return localStorage.getItem(`${PENDING_SYNC_KEY}::${roomCode}`) === '1';
+  } catch {
+    return false;
+  }
+}
+function hasPendingCloudSync() {
+  ensurePendingScope();
+  return isCloudSyncFlagged() || !!cloudSyncTimer || pendingDeletedIds.length > 0;
+}
+if (typeof window !== 'undefined' && !window.__rmhOnlineBound) {
+  window.__rmhOnlineBound = true;
+  window.addEventListener('online', () => {
+    if (currentUser && hasPendingCloudSync()) flushCloudRoomSync();
+  });
+}
+
 let cloudSyncInFlight = false;
 let cloudSyncPendingAgain = false;
 let cloudPullTimer = null;
 let isApplyingCloudSync = false;
+// Hai hàng chờ này lưu RIÊNG THEO NGƯỜI + PHÒNG: <khóa gốc>::<mã người>|<MÃ PHÒNG>
+const PENDING_DIRTY_KEY = 'rmh_pending_dirty_v1';
+const PENDING_DELETED_KEY = 'rmh_pending_deleted_v1';
+function getPendingScopeKey() {
+  const u = (typeof currentUser !== 'undefined' && currentUser)
+    ? String(currentUser.id || (typeof normalizePhone === 'function' ? normalizePhone(currentUser.phone) : currentUser.phone) || '')
+    : '';
+  const rc = getActiveRoomCodeForSync();
+  return u && rc ? `${u}|${rc}` : '';
+}
+function emptyPendingDirty() {
+  return {
+    fields: [],
+    memberNames: [],
+    memberQrs: [],
+    memberBusy: [],
+    taskIds: [],
+    scheduleKeys: [],
+    paidKeys: [],
+    scheduleGen: false
+  };
+}
+function loadPendingDirty(scope) {
+  const base = emptyPendingDirty();
+  if (!scope) return base;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(`${PENDING_DIRTY_KEY}::${scope}`) || 'null');
+    if (parsed && typeof parsed === 'object') {
+      Object.keys(base).forEach(k => {
+        if (k === 'scheduleGen') base.scheduleGen = !!parsed.scheduleGen;
+        else if (Array.isArray(parsed[k])) base[k] = parsed[k].map(String).filter(Boolean).slice(-120);
+      });
+    }
+    return base;
+  } catch {
+    return emptyPendingDirty();
+  }
+}
+function loadPendingDeletedIds(scope) {
+  if (!scope) return [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(`${PENDING_DELETED_KEY}::${scope}`) || 'null');
+    return parsed && Array.isArray(parsed.ids) ? parsed.ids.map(String).filter(Boolean).slice(-60) : [];
+  } catch {
+    return [];
+  }
+}
+function writePendingDeletedIds(scope, ids) {
+  if (!scope) return;
+  try {
+    const key = `${PENDING_DELETED_KEY}::${scope}`;
+    if (ids.length) localStorage.setItem(key, JSON.stringify({ ids: ids.slice(-60) }));
+    else localStorage.removeItem(key);
+  } catch {}
+}
+function writePendingDirty(scope, dirty) {
+  if (!scope) return;
+  try {
+    const key = `${PENDING_DIRTY_KEY}::${scope}`;
+    const hasAny = dirty.scheduleGen || Object.keys(dirty).some(k => Array.isArray(dirty[k]) && dirty[k].length > 0);
+    if (hasAny) localStorage.setItem(key, JSON.stringify(dirty));
+    else localStorage.removeItem(key);
+  } catch {}
+}
+let pendingScope = '';            // hai biến dưới đây đang là của người + phòng nào
 let pendingDeletedIds = [];
+let pendingDirty = emptyPendingDirty();
+let localStateSeq = 0;
+const roomStateSeq = {};          // mã phòng -> lần sửa gần nhất của phòng đó trên máy này
+function persistPendingDeletedIds() {
+  writePendingDeletedIds(pendingScope, pendingDeletedIds);
+}
+function persistPendingDirty() {
+  writePendingDirty(pendingScope, pendingDirty);
+}
+// Chuyển một lần các khóa dùng chung của bản cũ sang khóa riêng
+function migrateLegacyPendingKeys(scope) {
+  try {
+    const rooms = [];
+    [PENDING_DIRTY_KEY, PENDING_DELETED_KEY].forEach(base => {
+      const raw = localStorage.getItem(base);
+      if (!raw) return;
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch {}
+      const target = (parsed && !Array.isArray(parsed) && parsed._scope) || scope;
+      if (!target) return;
+      const value = Array.isArray(parsed) ? { ids: parsed } : parsed;
+      const key = `${base}::${target}`;
+      if (value && !localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(value));
+      localStorage.removeItem(base);
+      rooms.push(String(target).split('|').pop());
+    });
+    if (localStorage.getItem(PENDING_SYNC_KEY) === '1') {
+      if (!rooms.length && scope) rooms.push(scope.split('|').pop());
+      if (rooms.length) {
+        rooms.forEach(rc => markCloudSyncPending(true, rc));
+        localStorage.removeItem(PENDING_SYNC_KEY);
+      }
+    }
+  } catch {}
+}
+// Đổi người hoặc đổi phòng thì tự nạp đúng hàng chờ. Mọi hàm đọc/ghi hàng chờ đều gọi hàm này trước.
+function ensurePendingScope() {
+  const scope = getPendingScopeKey();
+  if (scope !== pendingScope) reloadPendingSyncBuffersForScope();
+}
+// Bỏ hẳn hàng chờ của người + phòng đang mở (chỉ dùng khi đã bị xóa khỏi phòng đó)
+function discardPendingForCurrentScope() {
+  ensurePendingScope();
+  markCloudSyncPending(false);
+  pendingDirty = emptyPendingDirty();
+  pendingDeletedIds = [];
+  persistPendingDirty();
+  persistPendingDeletedIds();
+}
+function reloadPendingSyncBuffersForScope() {
+  const scope = getPendingScopeKey();
+  migrateLegacyPendingKeys(scope);
+  pendingScope = scope;
+  pendingDirty = loadPendingDirty(scope);
+  pendingDeletedIds = loadPendingDeletedIds(scope);
+}
+function markRoomDirty(category, key) {
+  if (!category) return;
+  ensurePendingScope();
+  if (category === 'scheduleGen') {
+    pendingDirty.scheduleGen = true;
+    persistPendingDirty();
+    return;
+  }
+  if (!Array.isArray(pendingDirty[category])) return;
+  const s = String(key || '').trim();
+  if (!s) return;
+  if (!pendingDirty[category].includes(s)) {
+    pendingDirty[category].push(s);
+    if (pendingDirty[category].length > 120) pendingDirty[category] = pendingDirty[category].slice(-120);
+    persistPendingDirty();
+  }
+}
+function clonePendingDirty() {
+  ensurePendingScope();
+  return {
+    fields: pendingDirty.fields.slice(),
+    memberNames: pendingDirty.memberNames.slice(),
+    memberQrs: pendingDirty.memberQrs.slice(),
+    memberBusy: pendingDirty.memberBusy.slice(),
+    taskIds: pendingDirty.taskIds.slice(),
+    scheduleKeys: pendingDirty.scheduleKeys.slice(),
+    paidKeys: pendingDirty.paidKeys.slice(),
+    scheduleGen: !!pendingDirty.scheduleGen
+  };
+}
+function subtractPendingDirty(dirty, snapshot) {
+  const next = Object.assign(emptyPendingDirty(), dirty);
+  ['fields', 'memberNames', 'memberQrs', 'memberBusy', 'taskIds', 'scheduleKeys', 'paidKeys'].forEach(k => {
+    const sent = Array.isArray(snapshot[k]) ? snapshot[k] : [];
+    next[k] = next[k].filter(x => !sent.includes(x));
+  });
+  if (snapshot.scheduleGen) next.scheduleGen = false;
+  return next;
+}
+function clearPendingDirty(snapshot) {
+  ensurePendingScope();
+  pendingDirty = snapshot ? subtractPendingDirty(pendingDirty, snapshot) : emptyPendingDirty();
+  persistPendingDirty();
+}
+function stampRoomMeta(field) {
+  if (!state || !field) return;
+  if (!state._meta || typeof state._meta !== 'object') state._meta = {};
+  state._meta[field + 'At'] = Date.now();
+  if (field === 'scheduleGen') markRoomDirty('scheduleGen', true);
+  else markRoomDirty('fields', field);
+}
 
 function trackDeletedRoomItem(id) {
   if (!id) return;
+  ensurePendingScope();
   const s = String(id);
   if (!pendingDeletedIds.includes(s)) {
     pendingDeletedIds.push(s);
     if (pendingDeletedIds.length > 60) pendingDeletedIds = pendingDeletedIds.slice(-60);
+    persistPendingDeletedIds();
   }
 }
 
@@ -389,7 +625,13 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
     normalized.activeTab = prevTab || normalized.activeTab || 'dashboard';
     normalized.fundSubTab = prevFundSub || normalized.fundSubTab || 'expenses';
   }
-  if (prevBg && normalized.theme && !normalized.theme.customBgImage) {
+  // Chuyến đi đang xem là của riêng từng máy: người khác bấm chuyến khác thì máy này không nhảy theo
+  if (state && state.activeTripId && (normalized.trips || []).some(t => t.id === state.activeTripId)) {
+    normalized.activeTripId = state.activeTripId;
+  }
+  if (typeof loadDeviceTheme === 'function') {
+    normalized.theme = loadDeviceTheme();
+  } else if (prevBg && normalized.theme && !normalized.theme.customBgImage) {
     normalized.theme.customBgImage = prevBg;
   }
   normalized.members = (normalized.members || []).map(m => (
@@ -408,7 +650,7 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   return true;
 }
 
-async function flushCloudRoomSync() {
+async function flushCloudRoomSync(opts = {}) {
   if (!currentUser || !state || !state.roomCode || isApplyingCloudSync) return;
   if (typeof saveRoomToCloud !== 'function') return;
   if (cloudSyncInFlight) {
@@ -416,26 +658,76 @@ async function flushCloudRoomSync() {
     return;
   }
   cloudSyncInFlight = true;
+  ensurePendingScope();
+  // Ghi lại đang gửi cho AI, phòng NÀO: trong lúc chờ mạng có thể đã đăng xuất, đổi tài khoản hoặc chuyển phòng
+  const scopeAtStart = pendingScope;
+  const roomAtStart = getActiveRoomCodeForSync();
+  const seqAtStart = roomStateSeq[roomAtStart] || 0;
+  const isSameScope = () => getPendingScopeKey() === scopeAtStart;
   const deletedSnapshot = pendingDeletedIds.slice();
+  const dirtySnapshot = clonePendingDirty();
   try {
-    const res = await saveRoomToCloud(state, { deletedIds: deletedSnapshot });
+    const res = await saveRoomToCloud(state, {
+      deletedIds: deletedSnapshot,
+      dirty: dirtySnapshot,
+      forceReplace: !!(opts && opts.forceReplace)
+    });
+    const changedWhileSending = (roomStateSeq[roomAtStart] || 0) !== seqAtStart;
+    if (!isSameScope()) {
+      // Người khác hoặc phòng khác đang mở: chỉ dọn hàng chờ của người + phòng đã gửi, KHÔNG đụng state đang mở
+      if (res && res.ok) {
+        writePendingDeletedIds(scopeAtStart, loadPendingDeletedIds(scopeAtStart).filter(id => !deletedSnapshot.includes(id)));
+        if (!changedWhileSending) {
+          writePendingDirty(scopeAtStart, subtractPendingDirty(loadPendingDirty(scopeAtStart), dirtySnapshot));
+          markCloudSyncPending(false, roomAtStart);
+        }
+      } else if (res && res.code === 'not_member') {
+        markCloudSyncPending(false, roomAtStart);
+      }
+      return;
+    }
     if (res && res.ok) {
       pendingDeletedIds = pendingDeletedIds.filter(id => !deletedSnapshot.includes(id));
-      if (res.merged && res.room) {
-        applyCloudRoomToLocal(res.room, { preserveUiState: true });
-        if (typeof renderAll === 'function') renderAll();
-        if (typeof showToast === 'function') {
-          showToast('Đã tự động gộp thay đổi mới từ bạn cùng phòng!', 'dark');
+      persistPendingDeletedIds();
+      // Nếu người dùng vừa ghi thêm dữ liệu TRONG LÚC request đang bay:
+      // KHÔNG ghi đè state bằng res.room VÀ KHÔNG tăng state.version (giữ baseVersion cũ để lần gửi kế tiếp tự động gộp với thay đổi đồng thời trên máy chủ!)
+      if (changedWhileSending) {
+        markCloudSyncPending(true);
+        cloudSyncPendingAgain = true;
+      } else {
+        clearPendingDirty(dirtySnapshot);
+        markCloudSyncPending(false);
+        // chatRelabeled: máy chủ vừa ghi lại tên người gửi cho tin gửi hộ, cần hiện đúng trên máy này
+        if ((res.merged || res.chatRelabeled) && res.room) {
+          applyCloudRoomToLocal(res.room, { preserveUiState: true });
+          if (typeof renderAll === 'function') renderAll();
+          if (res.merged && typeof showToast === 'function' && state && Array.isArray(state.members) && state.members.length > 1) {
+            showToast('Đã tự động gộp thay đổi mới từ bạn cùng phòng!', 'dark');
+          }
+        } else if (res.version) {
+          state.version = Number(res.version);
+          const rooms = loadRoomsMap();
+          rooms[state.roomCode] = state;
+          saveRoomsMap(rooms);
         }
-      } else if (res.version) {
-        state.version = Number(res.version);
-        const rooms = loadRoomsMap();
-        rooms[state.roomCode] = state;
-        saveRoomsMap(rooms);
       }
+    } else if (res && res.code === 'not_member') {
+      markCloudSyncPending(false);
+      if (typeof handleRemovedFromRoom === 'function') handleRemovedFromRoom(res.error);
+    } else if (res && res.code === 'auth_required') {
+      markCloudSyncPending(true);
+      if (!window.__rmhAuthPrompted && typeof showToast === 'function') {
+        window.__rmhAuthPrompted = true;
+        showToast('Phiên đăng nhập đã hết hiệu lực (có thể do mật khẩu vừa được đổi). Vui lòng đăng xuất rồi đăng nhập lại để tiếp tục đồng bộ.', 'error');
+      }
+    } else if (res && res.offline) {
+      markCloudSyncPending(true);
+    } else if (res && res.error) {
+      markCloudSyncPending(true);
+      if (typeof showToast === 'function') showToast('Chưa lưu được lên máy chủ: ' + res.error, 'error');
     }
   } catch (e) {
-    // Giữ nguyên dữ liệu cục bộ, sẽ thử đồng bộ lại ở lần sửa kế tiếp
+    markCloudSyncPending(true, roomAtStart);
   } finally {
     cloudSyncInFlight = false;
     if (cloudSyncPendingAgain) {
@@ -443,6 +735,32 @@ async function flushCloudRoomSync() {
       scheduleCloudRoomSync();
     }
   }
+}
+
+// Gửi nốt thay đổi trước khi đăng xuất, chờ tối đa maxMs. Trả về true nếu không còn gì chưa gửi.
+async function flushPendingBeforeLeave(maxMs = 5000) {
+  const url = typeof getActiveAppsScriptUrl === 'function' ? getActiveAppsScriptUrl() : '';
+  if (!url || !currentUser || !state) return true;
+  if (!hasPendingCloudSync()) return true;
+  const me = currentUser;
+  const deadline = Date.now() + maxMs;
+  const pause = ms => new Promise(r => setTimeout(r, ms));
+  if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+  const work = (async () => {
+    while (cloudSyncInFlight && Date.now() < deadline) await pause(100);
+    if (currentUser === me && !cloudSyncInFlight && hasPendingCloudSync()) await flushCloudRoomSync();
+  })();
+  await Promise.race([work, pause(maxMs)]);
+  if (currentUser !== me) return true;
+  if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+  return !hasPendingCloudSync();
+}
+
+// Email nhắc nợ / nhắc trực do máy chủ tính từ dữ liệu phòng đã lưu, nên phải gửi nốt thay đổi trên máy này trước
+async function ensureSyncedForEmail() {
+  if (await flushPendingBeforeLeave(15000)) return true;
+  scheduleCloudRoomSync();
+  return false;
 }
 
 function scheduleCloudRoomSync() {
@@ -454,12 +772,89 @@ function scheduleCloudRoomSync() {
   }, 1200);
 }
 
+async function checkPendingJoinApproval() {
+  if (!currentUser || !currentUser.pendingJoinRoomCode || typeof fetchRoomFromCloud !== 'function') return false;
+  const me = currentUser;
+  const pendingCode = String(currentUser.pendingJoinRoomCode).trim().toUpperCase();
+  try {
+    const res = await fetchRoomFromCloud(pendingCode, 0, { returnMeta: true });
+    if (currentUser !== me) return false;
+    if (res && !res.ok && (res.code === 'not_member' || res.code === 'room_not_found') && typeof callCloudAuthApi === 'function') {
+      const prev = await callCloudAuthApi({ event: 'get_room', roomCode: pendingCode, previewOnly: true });
+      if (currentUser !== me) return false;
+      const rejected = prev && prev.ok && !prev.isMember && prev.pendingStatus !== 'pending';
+      const gone = prev && prev.code === 'room_not_found';
+      if (rejected || gone) {
+        delete currentUser.pendingJoinRoomCode;
+        saveSession(currentUser);
+        if (typeof renderPendingJoinStatusBanner === 'function') renderPendingJoinStatusBanner();
+        if (typeof showToast === 'function') {
+          showToast(
+            gone
+              ? `Phòng ${pendingCode} không còn tồn tại.`
+              : `Yêu cầu xin vào phòng ${pendingCode} đã bị từ chối. Bạn có thể gửi lại yêu cầu nếu cần.`,
+            'error'
+          );
+        }
+        return true;
+      }
+      return false;
+    }
+    const cloudRoom = (res && res.ok && res.room) ? res.room : null;
+    if (!cloudRoom || !Array.isArray(cloudRoom.members)) return false;
+    const myPhone = normalizePhone(currentUser.phone);
+    const myId = currentUser.id || myPhone;
+    const approved = cloudRoom.members.some(
+      m => (m.userId && m.userId === myId) || (myPhone && normalizePhone(m.phone) === myPhone)
+    );
+    if (approved) {
+      if (hasPendingCloudSync()) flushCloudRoomSync();
+      delete currentUser.pendingJoinRoomCode;
+      currentUser.roomCode = pendingCode;
+      const acc = accounts.find(a => (currentUser.id && a.id === currentUser.id) || normalizePhone(a.phone) === myPhone);
+      if (acc) { acc.roomCode = pendingCode; saveAccounts(accounts); }
+      saveSession(currentUser);
+      applyCloudRoomToLocal(cloudRoom, { preserveUiState: false });
+      if (state) state.activeTab = 'dashboard';
+      applyTheme();
+      if (typeof renderPendingJoinStatusBanner === 'function') renderPendingJoinStatusBanner();
+      if (typeof setTab === 'function') setTab('dashboard');
+      if (typeof renderAll === 'function') renderAll();
+      if (typeof showToast === 'function') {
+        showToast(`Chủ/Phó phòng đã duyệt! Chào mừng bạn vào phòng ${state.roomName} (${pendingCode})!`, 'success');
+      }
+      if (typeof triggerConfetti === 'function') triggerConfetti();
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
 async function pullRoomFromCloudIfNewer(silent = true) {
   if (!currentUser || !state || !state.roomCode || cloudSyncInFlight || isApplyingCloudSync) return false;
   if (typeof fetchRoomFromCloud !== 'function') return false;
+  // N4: Nếu có thay đổi cục bộ chưa kịp đẩy lên (đang chờ debounce 1.2s hoặc vừa có mạng lại) -> đẩy & gộp trước, KHÔNG ghi đè mất dữ liệu!
+  if (hasPendingCloudSync()) {
+    if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+    await flushCloudRoomSync();
+    return true;
+  }
+  if (currentUser.pendingJoinRoomCode) {
+    const switched = await checkPendingJoinApproval();
+    if (switched) return true;
+  }
   try {
+    const seqAtStart = localStateSeq;
+    const scopeAtStart = getPendingScopeKey();
     const res = await fetchRoomFromCloud(state.roomCode, Number(state.version || 0), { returnMeta: true });
+    if (getPendingScopeKey() !== scopeAtStart) return false;
+    if (res && res.code === 'not_member') {
+      if (typeof handleRemovedFromRoom === 'function') handleRemovedFromRoom(res.error);
+      return true;
+    }
     if (!res || !res.ok || res.unchanged || !res.room) return false;
+    // Nếu người dùng vừa thao tác cục bộ trong lúc đang tải về -> hủy áp dụng để không mất dữ liệu vừa ghi
+    if (localStateSeq !== seqAtStart || hasPendingCloudSync()) return false;
     const serverVer = Number(res.version || res.room.version || 0);
     if (serverVer > Number(state.version || 0)) {
       applyCloudRoomToLocal(res.room, { preserveUiState: true });
@@ -499,6 +894,9 @@ function saveState(opts = {}) {
   rooms[code] = state;
   const ok = saveRoomsMap(rooms);
   if (ok && !opts.skipCloud && !isApplyingCloudSync) {
+    localStateSeq += 1;
+    roomStateSeq[code] = localStateSeq;
+    markCloudSyncPending(true);
     scheduleCloudRoomSync();
   }
   return ok;
@@ -547,6 +945,12 @@ function ensureCurrentUserInRoom() {
     if (!matched.userId) { matched.userId = myId; changed = true; }
     if (myName && matched.name !== myName) { matched.name = myName; changed = true; }
     if (currentUser.email && matched.email !== currentUser.email) { matched.email = currentUser.email; changed = true; }
+  } else if (Number(state.version || 0) > 0 && state.members.length > 0) {
+    // Phòng đã đồng bộ từ server và không còn thành viên này -> đã bị xóa khỏi phòng, KHÔNG tự thêm lại!
+    if (typeof handleRemovedFromRoom === 'function') {
+      handleRemovedFromRoom('Bạn đã được xóa khỏi phòng này.');
+    }
+    return;
   } else {
     state.members.push({
       id: generateUid('m'),
@@ -638,6 +1042,10 @@ function isCurrentUserRoomDeputy() {
   if (currentUser.id && dep.userId && dep.userId === currentUser.id) return true;
   const myPhone = normalizePhone(currentUser.phone);
   return !!(myPhone && normalizePhone(dep.phone) === myPhone);
+}
+
+function canCurrentUserApproveMembers() {
+  return isCurrentUserRoomOwner() || isCurrentUserRoomDeputy();
 }
 
 function canCurrentUserVerifyExpense(exp) {

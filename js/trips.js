@@ -93,6 +93,19 @@ function computeTripSettlements(trip) {
   return { grandTotal, paidTotals, oweTotals, balances, remainingBalances, transfers, payments: trip.payments || [] };
 }
 
+// Mã thành viên của người đang đăng nhập, dùng để ghi "người tạo"
+function getMyMemberId() {
+  const me = (state && Array.isArray(state.members)) ? state.members.find(m => isMemberCurrentUser(m)) : null;
+  return me ? me.id : ((currentUser && currentUser.id) || '');
+}
+
+// Được xóa: người tạo, Chủ phòng, Phó phòng. Máy chủ cũng kiểm tra lại quyền này.
+function canCurrentUserDeleteTripItem(item) {
+  if (!item || !currentUser) return false;
+  if (canCurrentUserApproveMembers()) return true;
+  return !!item.createdBy && (item.createdBy === getMyMemberId() || item.createdBy === currentUser.id);
+}
+
 function renderTrips() {
   const tabsEl = document.getElementById('tripTabs');
   const container = document.getElementById('activeTripContainer');
@@ -113,13 +126,16 @@ function renderTrips() {
   tabsEl.querySelectorAll('[data-select-trip]').forEach(btn => {
     btn.onclick = () => {
       state.activeTripId = btn.dataset.selectTrip;
-      saveState();
+      saveState({ skipCloud: true });
       renderTrips();
     };
   });
 
   const trip = state.trips.find(t => t.id === state.activeTripId);
   const calc = computeTripSettlements(trip);
+  const canDeleteTrip = canCurrentUserDeleteTripItem(trip);
+  const creator = getMember(trip.createdBy);
+  const creatorText = creator.id ? ` • Người tạo: ${escapeHtml(creator.name)}` : '';
 
   const transferText = calc.transfers.length
     ? calc.transfers.map(tr => `• ${tr.from} trả ${tr.to}: ${fmtVND(tr.amount)}`).join('\n')
@@ -131,10 +147,10 @@ function renderTrips() {
         <div class="card p-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 class="text-sm font-bold text-slate-900">${escapeHtml(trip.name)}</h4>
-            <p class="text-xs text-slate-500 mt-0.5">Nhóm: ${escapeHtml(trip.people.join(', '))} • Tổng chi: <strong class="text-slate-900">${fmtVND(calc.grandTotal)}</strong></p>
+            <p class="text-xs text-slate-500 mt-0.5">Nhóm: ${escapeHtml(trip.people.join(', '))} • Tổng chi: <strong class="text-slate-900">${fmtVND(calc.grandTotal)}</strong>${creatorText}</p>
           </div>
           <div class="flex gap-2">
-            <button id="deleteTripBtn" class="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold hover:bg-rose-50 transition">Xóa nhóm</button>
+            ${canDeleteTrip ? `<button id="deleteTripBtn" class="px-3 py-2 rounded-xl border border-rose-200 text-rose-600 text-xs font-semibold hover:bg-rose-50 transition">Xóa nhóm</button>` : ''}
             <button id="openAddTripExpBtn" class="btn-primary px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5">
               <i data-lucide="plus" class="w-4 h-4"></i> Thêm khoản chi
             </button>
@@ -154,7 +170,7 @@ function renderTrips() {
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
                   <span class="text-xs font-extrabold text-slate-900">${fmtVND(e.amount)}</span>
-                  <button data-del-trip-exp="${e.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
+                  ${canDeleteTrip || canCurrentUserDeleteTripItem(e) ? `<button data-del-trip-exp="${e.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
                 </div>
               </div>
             `).join('') : `<p class="p-6 text-center text-xs text-slate-500">Chưa có khoản chi nào trong chuyến đi này.</p>`}
@@ -186,15 +202,19 @@ function renderTrips() {
         ${calc.payments.length ? `
           <div class="pt-3 border-t border-sky-200/70 space-y-1.5">
             <p class="text-[11px] font-bold text-slate-600 uppercase">Đã thanh toán (${calc.payments.length})</p>
-            ${calc.payments.map(pmt => `
+            ${calc.payments.map(pmt => {
+              const recorder = getMember(pmt.createdBy);
+              return `
               <div class="p-2.5 rounded-xl bg-white/80 border border-brand-200 flex items-center justify-between gap-2 text-xs">
                 <div class="min-w-0">
                   <p class="font-semibold text-slate-700 truncate">${escapeHtml(pmt.from)} → ${escapeHtml(pmt.to)}</p>
                   <p class="text-[11px] font-bold text-brand-700 line-through">${fmtVND(pmt.amount)}</p>
+                  ${recorder.id ? `<p class="text-[11px] text-slate-500 truncate">Người ghi: ${escapeHtml(recorder.name)}</p>` : ''}
                 </div>
-                <button data-undo-payment="${pmt.id}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-600 text-[11px] font-semibold shrink-0 transition">Hoàn tác</button>
+                ${canDeleteTrip || canCurrentUserDeleteTripItem(pmt) ? `<button data-undo-payment="${pmt.id}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-600 text-[11px] font-semibold shrink-0 transition">Hoàn tác</button>` : ''}
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
         ` : ''}
         <div class="pt-3 border-t border-sky-200/70 space-y-1.5">
@@ -216,11 +236,19 @@ function renderTrips() {
         <span class="truncate">${escapeHtml(p)}</span>
       </label>
     `).join('');
+    // Nhớ đúng chuyến lúc mở khung, để không ghi nhầm sang chuyến khác
+    document.getElementById('tripExpenseForm').dataset.tripId = trip.id;
     openModal('tripExpenseModal');
   };
 
-  document.getElementById('deleteTripBtn').onclick = () => {
+  const deleteTripBtn = document.getElementById('deleteTripBtn');
+  if (deleteTripBtn) deleteTripBtn.onclick = () => {
+    if (!canCurrentUserDeleteTripItem(trip)) {
+      showToast('Chỉ người tạo, Chủ phòng hoặc Phó phòng mới xóa được chuyến đi này.', 'error');
+      return;
+    }
     if (!window.confirm(`Bạn có chắc muốn xóa toàn bộ chuyến đi "${trip.name}" và các khoản chi bên trong?`)) return;
+    if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(trip.id);
     state.trips = state.trips.filter(t => t.id !== trip.id);
     state.activeTripId = state.trips[0]?.id || '';
     saveState();
@@ -239,7 +267,12 @@ function renderTrips() {
     btn.onclick = () => {
       const exp = trip.expenses.find(x => x.id === btn.dataset.delTripExp);
       if (!exp) return;
+      if (!canCurrentUserDeleteTripItem(trip) && !canCurrentUserDeleteTripItem(exp)) {
+        showToast('Chỉ người thêm khoản này, người tạo chuyến đi, Chủ phòng hoặc Phó phòng mới xóa được.', 'error');
+        return;
+      }
       if (!window.confirm(`Xóa khoản chi "${exp.title}" (${fmtVND(exp.amount)})?`)) return;
+      if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(btn.dataset.delTripExp);
       trip.expenses = trip.expenses.filter(x => x.id !== btn.dataset.delTripExp);
       saveState();
       renderTrips();
@@ -252,12 +285,21 @@ function renderTrips() {
       const tr = calc.transfers[Number(btn.dataset.recordPayment)];
       if (!tr) return;
       if (!Array.isArray(trip.payments)) trip.payments = [];
+      const todayIso = isoDate(0);
+      // Số thứ tự của lần trả giống hệt (cùng người, cùng số tiền, cùng ngày).
+      // Hai máy cùng bấm cho một khoản nợ sẽ ra cùng số nên máy chủ chỉ tính 1 lần.
+      const clean = v => String(v || '').trim().toLowerCase();
+      const same = trip.payments.filter(p => p && clean(p.from) === clean(tr.from) && clean(p.to) === clean(tr.to)
+        && Math.round(Number(p.amount || 0)) === Math.round(Number(tr.amount || 0)) && String(p.date || '') === todayIso);
+      const seq = same.length ? Math.max(...same.map(p => Number(p.seq || 0))) + 1 : 0;
       trip.payments.push({
         id: 'tp_' + Date.now() + '_' + Math.random().toString(16).slice(2, 6),
         from: tr.from,
         to: tr.to,
         amount: tr.amount,
-        date: isoDate(0)
+        date: todayIso,
+        seq,
+        createdBy: getMyMemberId()
       });
       if (typeof triggerConfetti === 'function') triggerConfetti(btn);
       saveState();
@@ -269,6 +311,12 @@ function renderTrips() {
   container.querySelectorAll('[data-undo-payment]').forEach(btn => {
     btn.onclick = () => {
       const pid = btn.dataset.undoPayment;
+      const pmt = (trip.payments || []).find(p => p.id === pid);
+      if (!canCurrentUserDeleteTripItem(trip) && !canCurrentUserDeleteTripItem(pmt)) {
+        showToast('Chỉ người ghi dòng này, người tạo chuyến đi, Chủ phòng hoặc Phó phòng mới hoàn tác được.', 'error');
+        return;
+      }
+      if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(pid);
       trip.payments = (trip.payments || []).filter(p => p.id !== pid);
       saveState();
       renderTrips();
@@ -314,7 +362,7 @@ function initTripsEvents() {
     }
 
     const id = generateUid('tr');
-    state.trips.unshift({ id, name, createdAt: isoDate(0), people, expenses: [], payments: [] });
+    state.trips.unshift({ id, name, createdAt: isoDate(0), createdBy: getMyMemberId(), people, expenses: [], payments: [] });
     state.activeTripId = id;
     if (!saveState()) {
       state.trips.shift();
@@ -333,10 +381,13 @@ function initTripsEvents() {
 
   document.getElementById('tripExpenseForm').onsubmit = (e) => {
     e.preventDefault();
-    const trip = state.trips.find(t => t.id === state.activeTripId);
-    if (!trip) return;
+    const trip = state.trips.find(t => t.id === (e.target.dataset.tripId || state.activeTripId));
+    if (!trip) {
+      showToast('Chuyến đi này vừa bị xóa nên không lưu được khoản chi.', 'error');
+      return;
+    }
     const title = document.getElementById('tripExpTitle').value.trim();
-    const amount = Math.round(Number(document.getElementById('tripExpAmount').value));
+    const amount = parseMoneyInput(document.getElementById('tripExpAmount').value);
     const payer = document.getElementById('tripExpPayer').value;
     const participants = Array.from(document.querySelectorAll('.trip-part-chk:checked')).map(c => c.value);
     if (!title) {
@@ -351,7 +402,7 @@ function initTripsEvents() {
       showToast('Chọn ít nhất 1 người để chia khoản này.', 'error');
       return;
     }
-    trip.expenses.unshift({ id: generateUid('te'), title, amount, payer, participants });
+    trip.expenses.unshift({ id: generateUid('te'), title, amount, payer, participants, createdBy: getMyMemberId() });
     if (!saveState()) {
       trip.expenses.shift();
       return;

@@ -16,7 +16,12 @@ const CONFIG = {
   REMIND_DAYS_BEFORE_DUE: 3,
   REMIND_TOMORROW_DUTY: true,
   DEFAULT_QR_IMAGE_URL: '',
-  MAX_OTP_ATTEMPTS: 5
+  MAX_OTP_ATTEMPTS: 5,
+  OTP_MAX_PER_EMAIL: 8, // số mã tối đa gửi tới một Gmail trong 6 giờ
+  OTP_MAX_NEW_PER_DAY: 60, // số mã tối đa mỗi ngày cho Gmail chưa gắn tài khoản nào
+  OTP_RESERVED_QUOTA: 20, // số thư mỗi ngày để dành cho khôi phục mật khẩu và nhắc nợ
+  DUTY_MAIL_MAX_PER_PERSON: 6, // số Email nhắc trực nhật tối đa tới một người trong 6 giờ
+  FUND_MAIL_MAX_PER_ROOM: 6 // số lần tối đa một phòng gửi Email nhắc đóng tiền trong 6 giờ
 };
 
 const FEEDBACK_HEADERS = [
@@ -58,6 +63,11 @@ function doPost(e) {
       return jsonResponse_({ ok: false, error: 'Empty body' });
     }
     const data = JSON.parse(e.postData.contents);
+    // Bảo mật: TUYỆT ĐỐI xóa mọi cờ nội bộ do client gửi lên qua HTTP JSON
+    if (data && typeof data === 'object') {
+      delete data._internal;
+      delete data._internalSave;
+    }
     const event = String(data.event || '').trim();
 
     // Bắt buộc kiểm tra API_SECRET với mọi tác vụ gửi Email / Đồng bộ / OTP
@@ -68,7 +78,7 @@ function doPost(e) {
     const warnings = [];
     const supabaseActive = !!getSupabaseConfig_();
     const sheetOnlyLockEvents = ['private_feedback', 'sync_all', 'sync_schedule', 'monthly_fund_report'];
-    const hybridLockEvents = ['save_room', 'register_user', 'update_user_room', 'reset_user_password'];
+    const hybridLockEvents = ['save_room', 'register_user', 'update_user_room', 'reset_user_password', 'update_user_profile', 'request_join_room', 'review_join_request'];
     const needsSheetLock = sheetOnlyLockEvents.indexOf(event) !== -1 || (!supabaseActive && hybridLockEvents.indexOf(event) !== -1);
     const lock = needsSheetLock ? LockService.getScriptLock() : null;
     if (lock) lock.waitLock(15000);
@@ -86,18 +96,38 @@ function doPost(e) {
           }
           handlePrivateFeedback_(data);
           break;
-        case 'sync_all':
-          handleSyncAll_(data, warnings);
+        case 'sync_all': {
+          const authSync = verifySessionToken_(data.sessionToken);
+          if (!authSync) return jsonResponse_({ ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để đồng bộ lịch & công nợ.' });
+          const authSyncRoom = getVerifiedRoomForActor_(data.roomCode, authSync);
+          if (!authSyncRoom.ok) return jsonResponse_(authSyncRoom);
+          handleSyncAll_(data, warnings, authSyncRoom.room, authSync);
           break;
-        case 'sync_schedule':
-          handleSyncSchedule_(data, warnings);
+        }
+        case 'sync_schedule': {
+          const authSch = verifySessionToken_(data.sessionToken);
+          if (!authSch) return jsonResponse_({ ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để đồng bộ lịch trực.' });
+          const authSchRoom = getVerifiedRoomForActor_(data.roomCode, authSch);
+          if (!authSchRoom.ok) return jsonResponse_(authSchRoom);
+          handleSyncSchedule_(data, warnings, authSchRoom.room, authSch);
           break;
-        case 'monthly_fund_report':
-          handleMonthlyFundReport_(data, warnings);
-          break;
-        case 'duty_reminder':
-          handleDutyReminder_(data);
-          break;
+        }
+        case 'monthly_fund_report': {
+          const authRep = verifySessionToken_(data.sessionToken);
+          if (!authRep) return jsonResponse_({ ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để gửi báo cáo quỹ phòng.' });
+          const authRepRoom = getVerifiedRoomForActor_(data.roomCode, authRep);
+          if (!authRepRoom.ok) return jsonResponse_(authRepRoom);
+          const repRes = handleMonthlyFundReport_(data, warnings, authRepRoom.room, authRep);
+          if (warnings.length) repRes.warnings = warnings;
+          return jsonResponse_(Object.assign({ event: event }, repRes));
+        }
+        case 'duty_reminder': {
+          const authDuty = verifySessionToken_(data.sessionToken);
+          if (!authDuty) return jsonResponse_({ ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để gửi nhắc trực nhật.' });
+          const authDutyRoom = getVerifiedRoomForActor_(data.roomCode, authDuty);
+          if (!authDutyRoom.ok) return jsonResponse_(authDutyRoom);
+          return jsonResponse_(Object.assign({ event: event }, handleDutyReminder_(data, authDutyRoom.room)));
+        }
         case 'send_email_otp':
           return jsonResponse_(handleSendEmailOtp_(data));
         case 'verify_email_otp':
@@ -106,6 +136,10 @@ function doPost(e) {
           return jsonResponse_(handleSaveRoom_(data));
         case 'get_room':
           return jsonResponse_(handleGetRoom_(data));
+        case 'request_join_room':
+          return jsonResponse_(handleRequestJoinRoom_(data));
+        case 'review_join_request':
+          return jsonResponse_(handleReviewJoinRequest_(data));
         case 'register_user':
           return jsonResponse_(handleRegisterUser_(data));
         case 'login_user':
@@ -114,8 +148,15 @@ function doPost(e) {
           return jsonResponse_(handleUpdateUserRoom_(data));
         case 'find_user_for_reset':
           return jsonResponse_(handleFindUserForReset_(data));
-        case 'reset_user_password':
-          return jsonResponse_(handleResetUserPassword_(data));
+        case 'list_users_admin':
+          return jsonResponse_(handleListUsersAdmin_(data));
+        case 'reset_user_password': {
+          const resetRes = handleResetUserPassword_(data);
+          if (resetRes && resetRes.ok) CacheService.getScriptCache().remove('login_fail_' + normalizePhoneServer_(data.phone));
+          return jsonResponse_(resetRes);
+        }
+        case 'update_user_profile':
+          return jsonResponse_(handleUpdateUserProfile_(data));
         case 'ai_chat':
           return jsonResponse_(handleAiChat_(data));
         default:
@@ -190,101 +231,387 @@ function normalizeRoomCode_(code) {
   return clean || 'DEFAULT';
 }
 
-function handleSyncAll_(data, warnings) {
-  const roomCode = normalizeRoomCode_(data.roomCode);
-  saveRoomConfig_(roomCode, {
-    roomName: data.room || 'Phòng của tôi',
-    paymentDueDay: String(data.paymentDueDay || 5),
-    month: data.month || getCurrentMonthKey_(),
-    totalFund: String(data.totalFund || 0),
-    totalNote: String(data.totalNote || 0),
-    grandTotal: String(data.grandTotal || 0),
-    perPersonAvg: String(data.perPersonAvg || 0),
-    lastSync: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm')
-  });
-
-  if (Array.isArray(data.members)) writeMembersSheet_(roomCode, data.members);
-  if (Array.isArray(data.membersQr)) writeQrSheet_(roomCode, data.membersQr, warnings);
-  if (Array.isArray(data.schedule)) writeScheduleSheet_(roomCode, data.schedule);
-  if (Array.isArray(data.debts)) {
-    writeDebtsSheet_(roomCode, data.debts, data.month || getCurrentMonthKey_(), data.paymentDueDay || 5);
-  }
+// Số tiền nợ, lịch trực, tên phòng LUÔN tính từ phòng đang lưu trên máy chủ, không dùng số liệu do máy khách gửi lên.
+// Nếu tin máy khách thì một thành viên bất kỳ có thể gửi Email đòi tiền giả kèm mã QR giả tới bạn cùng phòng.
+function buildRoomMoneySnapshot_(room) {
+  const month = getCurrentMonthKey_();
+  const computed = computeRoomDebtsFromState_(room, month);
+  const totalNote = (Array.isArray(room.quickNotes) ? room.quickNotes : []).reduce(function (sum, n) {
+    return n && String(n.date || '').slice(0, 7) === month ? sum + (Math.round(Number(n.amount)) || 0) : sum;
+  }, 0);
+  const memberCount = (Array.isArray(room.members) ? room.members : []).filter(Boolean).length;
+  const grandTotal = computed.grandTotal + totalNote;
+  return {
+    roomName: String(room.roomName || 'Phòng của tôi'),
+    dueDay: Math.min(31, Math.max(1, Math.round(Number(room.paymentDueDay)) || 5)),
+    month: month,
+    totalFund: computed.grandTotal,
+    totalNote: totalNote,
+    grandTotal: grandTotal,
+    perPersonAvg: Math.round(grandTotal / (memberCount || 1)),
+    debts: computed.debts
+  };
 }
 
-function handleSyncSchedule_(data, warnings) {
-  const roomCode = normalizeRoomCode_(data.roomCode);
+function saveMoneyConfig_(roomCode, snap) {
   saveRoomConfig_(roomCode, {
-    roomName: data.room || 'Phòng của tôi',
-    paymentDueDay: String(data.paymentDueDay || getRoomConfigValue_(roomCode, 'paymentDueDay', '5')),
+    roomName: snap.roomName,
+    paymentDueDay: String(snap.dueDay),
+    month: snap.month,
+    totalFund: String(snap.totalFund),
+    totalNote: String(snap.totalNote),
+    grandTotal: String(snap.grandTotal),
+    perPersonAvg: String(snap.perPersonAvg),
     lastSync: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm')
   });
-  if (Array.isArray(data.members)) writeMembersSheet_(roomCode, data.members);
-  if (Array.isArray(data.membersQr)) writeQrSheet_(roomCode, data.membersQr, warnings);
-  if (Array.isArray(data.schedule)) writeScheduleSheet_(roomCode, data.schedule);
+}
+
+function buildScheduleRows_(room) {
+  const dayNames = ['Chủ nhật', 'Thứ 2', 'Thứ 3', 'Thứ 4', 'Thứ 5', 'Thứ 6', 'Thứ 7'];
+  const membersById = {};
+  (Array.isArray(room.members) ? room.members : []).forEach(function (m) { if (m && m.id) membersById[m.id] = m; });
+  return (Array.isArray(room.schedule) ? room.schedule : []).filter(function (s) { return s && s.date; }).map(function (s) {
+    const m = membersById[s.memberId] || { name: 'Đã xóa' };
+    return {
+      date: String(s.date),
+      dayLabel: dayNames[Number(s.dayOfWeek)] || '',
+      memberName: m.name || 'Thành viên',
+      memberPhone: m.phone || '',
+      memberEmail: String(m.email || '').trim().toLowerCase(),
+      taskName: s.taskName || 'Trực nhật',
+      done: !!s.done
+    };
+  });
+}
+
+// Ảnh QR nhận tiền, trả về { tên thành viên: ảnh }.
+// Supabase lưu sẵn QR trong phòng. Google Sheets không lưu được (mỗi ô tối đa 50.000 ký tự) nên phải lấy từ máy người dùng:
+// ai cũng chỉ gửi được QR của chính mình, riêng Chủ phòng và Phó phòng gửi được QR của mọi người (đúng như quyền sửa trong web).
+function saveRoomQrSheet_(roomCode, room, actor, sentQr, warnings) {
+  const members = (Array.isArray(room.members) ? room.members : []).filter(function (m) { return m && m.name; });
+  const inSupabase = !!getSupabaseConfig_();
+  const saved = inSupabase ? {} : readQrMap_(roomCode);
+  const canSendAll = isActorOwnerOrDeputy_(room, { userId: actor && actor.uid, phone: actor && actor.phone });
+  const me = findActorMember_(room, actor);
+  const nameCount = {};
+  members.forEach(function (m) { const n = String(m.name).trim(); nameCount[n] = (nameCount[n] || 0) + 1; });
+  const sent = {};
+  (Array.isArray(sentQr) ? sentQr : []).forEach(function (q) {
+    const n = String((q && q.name) || '').trim();
+    const qr = sanitizeQrImage_(q && q.qrImage);
+    if (n && qr) sent[n] = qr;
+  });
+  const map = {};
+  members.forEach(function (m) {
+    const n = String(m.name).trim();
+    if (map[n]) return;
+    if (inSupabase) {
+      map[n] = sanitizeQrImage_(m.qrImage);
+      return;
+    }
+    const isMine = !!me && m.id === me.id && nameCount[n] === 1;
+    if (isMine && Array.isArray(sentQr)) map[n] = sent[n] || '';
+    else map[n] = (canSendAll && sent[n]) || saved[n] || '';
+  });
+  const rows = Object.keys(map).filter(function (n) { return map[n]; }).map(function (n) { return { name: n, qrImage: map[n] }; });
+  writeQrSheet_(roomCode, rows, warnings);
+  return map;
+}
+
+function handleSyncAll_(data, warnings, room, actor) {
+  const roomCode = normalizeRoomCode_(data.roomCode);
+  const snap = buildRoomMoneySnapshot_(room);
+  saveMoneyConfig_(roomCode, snap);
+  writeMembersSheet_(roomCode, (Array.isArray(room.members) ? room.members : []).filter(Boolean));
+  saveRoomQrSheet_(roomCode, room, actor, data.membersQr, warnings);
+  writeScheduleSheet_(roomCode, buildScheduleRows_(room));
+  writeDebtsSheet_(roomCode, snap.debts, snap.month, snap.dueDay);
+}
+
+function handleSyncSchedule_(data, warnings, room, actor) {
+  const roomCode = normalizeRoomCode_(data.roomCode);
+  const snap = buildRoomMoneySnapshot_(room);
+  saveRoomConfig_(roomCode, {
+    roomName: snap.roomName,
+    paymentDueDay: String(snap.dueDay),
+    lastSync: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm')
+  });
+  writeMembersSheet_(roomCode, (Array.isArray(room.members) ? room.members : []).filter(Boolean));
+  saveRoomQrSheet_(roomCode, room, actor, data.membersQr, warnings);
+  writeScheduleSheet_(roomCode, buildScheduleRows_(room));
 }
 
 // ============================================================================
 // 4. GỬI GMAIL NHẮC ĐÓNG TIỀN (KÈM MÃ QR) & TRỰC NHẬT NGAY KHI BẤM NÚT
 // ============================================================================
 
-function handleMonthlyFundReport_(data, warnings) {
+function getVerifiedRoomForActor_(roomCodeRaw, actor) {
+  const roomCode = normalizeRoomCode_(roomCodeRaw);
+  if (!roomCode || roomCode === 'DEFAULT') {
+    return { ok: false, code: 'invalid_room', error: 'Mã phòng không hợp lệ.' };
+  }
+  const res = handleGetRoom_({ roomCode: roomCode, sinceVersion: 0, _internal: true });
+  if (!res || !res.ok || !res.room) {
+    return { ok: false, code: 'room_not_found', error: 'Không tìm thấy phòng ' + roomCode + '.' };
+  }
+  if (!isActorMemberOfRoom_(res.room, actor)) {
+    return { ok: false, code: 'not_member', error: 'Bạn không phải thành viên của phòng ' + roomCode + '.' };
+  }
+  return { ok: true, room: res.room };
+}
+
+// Người nhận, số tiền, mã QR đều lấy từ phòng trên máy chủ. Trả về đúng số thư đã gửi để web báo cho đúng.
+function handleMonthlyFundReport_(data, warnings, room, actor) {
   const roomCode = normalizeRoomCode_(data.roomCode);
-  const roomName = data.room || getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
-  const dueDay = Number(data.paymentDueDay || getRoomConfigValue_(roomCode, 'paymentDueDay', '5'));
-  const monthStr = data.month || getCurrentMonthKey_();
-  const grandTotal = Number(data.grandTotal || 0);
-  const debts = Array.isArray(data.debts) ? data.debts : [];
+  const snap = buildRoomMoneySnapshot_(room);
+  saveMoneyConfig_(roomCode, snap);
+  const qrMap = saveRoomQrSheet_(roomCode, room, actor, data.membersQr, warnings);
+  writeDebtsSheet_(roomCode, snap.debts, snap.month, snap.dueDay);
 
-  saveRoomConfig_(roomCode, {
-    roomName: roomName,
-    paymentDueDay: String(dueDay),
-    month: monthStr,
-    totalFund: String(data.totalFund || 0),
-    totalNote: String(data.totalNote || 0),
-    grandTotal: String(grandTotal),
-    perPersonAvg: String(data.perPersonAvg || 0),
-    lastSync: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm')
-  });
+  const withEmail = snap.debts.filter(function (d) { return d.memberEmail.indexOf('@') > 0; });
+  const result = { ok: true, sent: 0, failed: 0, skippedQuota: 0, skippedNoEmail: snap.debts.length - withEmail.length };
+  if (!withEmail.length) return result;
 
-  if (Array.isArray(data.membersQr)) writeQrSheet_(roomCode, data.membersQr, warnings);
-  writeDebtsSheet_(roomCode, debts, monthStr, dueDay);
-
-  const qrMap = readQrMap_(roomCode);
-  sendPaymentEmailsToDebts_(
-    roomName,
-    monthStr,
-    dueDay,
-    grandTotal,
-    debts,
-    `Thông báo đóng tiền phòng tháng ${monthStr}`,
+  const cache = CacheService.getScriptCache();
+  const rateKey = 'fund_mail_' + roomCode;
+  const used = Number(cache.get(rateKey) || '0');
+  if (used >= CONFIG.FUND_MAIL_MAX_PER_ROOM) {
+    return { ok: false, code: 'rate_limited', error: 'Phòng vừa gửi Email nhắc đóng tiền ' + used + ' lần. Vui lòng đợi vài giờ rồi gửi lại.' };
+  }
+  const mail = sendPaymentEmailsToDebts_(
+    snap.roomName,
+    snap.month,
+    snap.dueDay,
+    snap.grandTotal,
+    withEmail,
+    `Thông báo đóng tiền phòng tháng ${snap.month}`,
     qrMap
   );
+  if (mail.sent > 0) cache.put(rateKey, String(used + 1), 21600);
+  if (!mail.sent) {
+    return mail.skippedQuota
+      ? { ok: false, code: 'mail_quota', error: 'Đã hết hạn mức gửi Gmail hôm nay nên chưa gửi được Email nào. Vui lòng thử lại ngày mai.' }
+      : { ok: false, code: 'mail_failed', error: 'Chưa gửi được Email nào. Hãy kiểm tra lại địa chỉ Gmail của các bạn còn nợ.' };
+  }
+  result.sent = mail.sent;
+  result.failed = mail.failed;
+  result.skippedQuota = mail.skippedQuota;
+  return result;
 }
 
-function handleDutyReminder_(data) {
-  const roomCode = normalizeRoomCode_(data.roomCode);
-  const roomName = data.room || getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
-  if (!data.memberEmail) return;
-  if (MailApp.getRemainingDailyQuota() < 1) {
-    throw new Error('Đã hết hạn mức gửi Gmail hôm nay.');
+function handleDutyReminder_(data, room) {
+  const targetEmail = String(data.memberEmail || '').trim().toLowerCase();
+  if (!targetEmail) {
+    return { ok: false, code: 'no_email', error: 'Thành viên này chưa nhập Gmail nên chưa gửi được Email nhắc.' };
   }
+  const sameEmail = (Array.isArray(room.members) ? room.members : []).filter(function (m) {
+    return m && String(m.email || '').trim().toLowerCase() === targetEmail;
+  });
+  if (!sameEmail.length) {
+    return { ok: false, code: 'forbidden_recipient', error: 'Không được phép gửi email tới địa chỉ ngoài danh sách thành viên phòng.' };
+  }
+  const member = sameEmail.find(function (m) { return m.name === data.memberName; }) || sameEmail[0];
+
+  // Mỗi người chỉ nhận tối đa vài thư nhắc trong 6 giờ, tránh bị bạn cùng phòng làm phiền và tốn hết hạn mức Gmail
+  const cache = CacheService.getScriptCache();
+  const rateKey = ('duty_mail_' + normalizeRoomCode_(data.roomCode) + '_' + String(member.id || targetEmail)).slice(0, 200);
+  const used = Number(cache.get(rateKey) || '0');
+  if (used >= CONFIG.DUTY_MAIL_MAX_PER_PERSON) {
+    return { ok: false, code: 'rate_limited', error: 'Đã gửi ' + used + ' Email nhắc ' + (member.name || 'bạn này') + ' rồi. Vui lòng đợi vài giờ rồi nhắc lại.' };
+  }
+  if (MailApp.getRemainingDailyQuota() < 1) {
+    return { ok: false, code: 'mail_quota', error: 'Đã hết hạn mức gửi Gmail hôm nay nên chưa gửi được Email nhắc.' };
+  }
+
+  // Tên việc lấy từ lịch trực trên máy chủ, không dùng chữ do máy khách gửi lên
+  const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) ? String(data.date) : getTodayIso_(0);
+  const asked = String(data.task || '');
+  const dayItems = (Array.isArray(room.schedule) ? room.schedule : []).filter(function (s) {
+    return s && s.date === dateIso && s.memberId === member.id && !s.done && s.taskName;
+  });
+  const askedItems = dayItems.filter(function (s) { return asked.indexOf(s.taskName) !== -1; });
+  const names = [];
+  (askedItems.length ? askedItems : dayItems).forEach(function (s) { if (names.indexOf(s.taskName) === -1) names.push(s.taskName); });
   sendDutyEmail_(
-    data.memberEmail,
-    data.memberName || 'bạn',
-    roomName,
-    data.date || getTodayIso_(0),
-    data.task || 'Trực nhật phòng',
+    targetEmail,
+    member.name || 'bạn',
+    String(room.roomName || 'Phòng của tôi'),
+    dateIso,
+    names.join(', ') || 'Trực nhật phòng',
     false
   );
+  cache.put(rateKey, String(used + 1), 21600);
+  return { ok: true, sent: 1 };
 }
-
 // ============================================================================
 // 5. GỬI GMAIL TỰ ĐỘNG THEO LỊCH HẰNG NGÀY CHO TẤT CẢ CÁC PHÒNG (TIME-DRIVEN)
 // ============================================================================
 
+function isRoomActiveForAutoEmail_(room) {
+  if (!room || typeof room !== 'object') return false;
+  if (room.emailRemindersEnabled === false) return false;
+  const members = Array.isArray(room.members) ? room.members : [];
+  // Bỏ qua phòng trống / phòng thử nghiệm chỉ có 1 người
+  if (members.length < 2) return false;
+  // Bỏ qua phòng bỏ không quá 30 ngày không có cập nhật nào
+  if (room._updatedAt) {
+    const updatedMs = new Date(room._updatedAt).getTime();
+    if (!isNaN(updatedMs) && (Date.now() - updatedMs) > 30 * 24 * 60 * 60 * 1000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Trả về null CHỈ khi chưa cấu hình Supabase. Supabase lỗi thì thử lại rồi báo lỗi và bỏ lượt gửi:
+// không được chuyển sang dữ liệu Google Sheets vì đó là bản cũ, sẽ gửi nhắc sai người, sai tiền.
+function loadAllRoomsFromSupabase_() {
+  const sb = getSupabaseConfig_();
+  if (!sb) return null;
+  let res = null;
+  for (let tryNo = 0; tryNo < 3; tryNo++) {
+    if (tryNo > 0) Utilities.sleep(5000);
+    try {
+      res = supabaseRequest_(sb, 'get', 'rm_rooms?select=room_code,room_name,payment_due_day,members,room_state,updated_at&limit=200');
+    } catch (e) {
+      res = { ok: false, status: String(e) };
+    }
+    if (res && res.ok && Array.isArray(res.data)) break;
+  }
+  if (!res || !res.ok || !Array.isArray(res.data)) {
+    throw new Error('Không đọc được dữ liệu phòng từ Supabase (' + ((res && res.status) || 'không rõ') + ') nên bỏ lượt gửi Email tự động này.');
+  }
+  return res.data.map(function (row) {
+    const st = (row.room_state && typeof row.room_state === 'object') ? row.room_state : {};
+    return Object.assign({}, st, {
+      roomCode: normalizeRoomCode_(row.room_code || st.roomCode),
+      roomName: st.roomName || row.room_name || 'Phòng của tôi',
+      paymentDueDay: Number(st.paymentDueDay || row.payment_due_day || 5),
+      members: Array.isArray(st.members) ? st.members : (Array.isArray(row.members) ? row.members : []),
+      _updatedAt: row.updated_at || st.updatedAt || ''
+    });
+  });
+}
+
+// Chế độ Google Sheets: ưu tiên phòng đang lưu (trang tính Rooms), không có mới dùng bản đồng bộ lần cuối
+function loadLiveRoomFromSheet_(roomCode) {
+  try {
+    const res = handleGetRoom_({ roomCode: roomCode, _internal: true });
+    const room = res && res.ok ? res.room : null;
+    return room && Array.isArray(room.members) && room.members.length && Array.isArray(room.expenses) ? room : null;
+  } catch (e) {
+    Logger.log('loadLiveRoomFromSheet_ error: ' + e);
+    return null;
+  }
+}
+
+// Phần tiền của một người, làm tròn y hệt getExpenseShare trong js/state.js để Email và web luôn khớp nhau
+function getExpenseShareServer_(exp, pid) {
+  const custom = exp.customShares && typeof exp.customShares === 'object' ? exp.customShares[pid] : undefined;
+  if (custom !== undefined && isFinite(Number(custom))) return Math.round(Number(custom));
+  const count = exp.participants.length || 1;
+  const total = Math.round(Number(exp.amount) || 0);
+  const base = Math.floor(total / count);
+  const remainder = total - base * count;
+  return exp.participants.indexOf(pid) >= count - remainder ? base + 1 : base;
+}
+
+function computeRoomDebtsFromState_(room, targetMonth) {
+  const members = Array.isArray(room.members) ? room.members : [];
+  const expenses = Array.isArray(room.expenses) ? room.expenses : [];
+  const owner = members.find(function (m) { return m && m.id === room.ownerMemberId; }) || members[0];
+  const membersById = {};
+  const byId = {};
+  const qrMap = {};
+  members.forEach(function (m) {
+    if (m && m.id) {
+      membersById[m.id] = m;
+      byId[m.id] = { member: m, totalOwes: 0, count: 0, payeesById: {} };
+    }
+    if (m && m.name && m.qrImage) qrMap[m.name] = m.qrImage;
+  });
+
+  let grandTotal = 0;
+  expenses.forEach(function (exp) {
+    if (!exp || !Array.isArray(exp.participants) || !exp.participants.length) return;
+    if (!targetMonth || String(exp.date || '').slice(0, 7) === String(targetMonth)) {
+      grandTotal += Number(exp.amount || 0);
+    }
+    const parts = exp.participants;
+    const paidMap = (exp.paidMap && typeof exp.paidMap === 'object') ? exp.paidMap : {};
+    const payer = membersById[exp.payerId] || owner;
+    const payerKey = (payer && payer.id) || 'owner';
+    const payerName = (payer && payer.name) || 'Chủ phòng';
+    const payerQr = (payer && payer.qrImage) || '';
+
+    parts.forEach(function (pid) {
+      if (!byId[pid]) return;
+      if (paidMap[pid] === true) return;
+      // Đã báo chuyển khoản và đang chờ duyệt thì không nhắc nợ nữa
+      const proof = exp.paymentProofs && typeof exp.paymentProofs === 'object' ? exp.paymentProofs[pid] : null;
+      if (proof && proof.status === 'pending') return;
+      const share = getExpenseShareServer_(exp, pid);
+      if (share > 0) {
+        byId[pid].totalOwes += share;
+        byId[pid].count += 1;
+        if (!byId[pid].payeesById[payerKey]) {
+          byId[pid].payeesById[payerKey] = { payerName: payerName, amount: 0, items: [], qrImage: payerQr };
+        }
+        byId[pid].payeesById[payerKey].amount += share;
+        if (exp.title) byId[pid].payeesById[payerKey].items.push(exp.title + ' (' + formatVND_(share) + ')');
+      }
+    });
+  });
+
+  const debts = Object.keys(byId).map(function (id) { return byId[id]; }).filter(function (x) { return x.totalOwes > 0; }).map(function (x) {
+    const payees = Object.keys(x.payeesById).map(function (pk) {
+      const p = x.payeesById[pk];
+      return { payerName: p.payerName, amount: Math.round(p.amount), items: p.items, qrImage: p.qrImage };
+    });
+    return {
+      memberName: x.member.name || 'Thành viên',
+      memberPhone: x.member.phone || '',
+      memberEmail: String(x.member.email || '').trim().toLowerCase(),
+      amountOwed: Math.round(x.totalOwes),
+      itemCount: x.count,
+      unpaidCount: x.count,
+      payeeName: payees.length ? payees[0].payerName : ((owner && owner.name) || 'Chủ phòng'),
+      qrImage: payees.length ? payees[0].qrImage : ((owner && owner.qrImage) || ''),
+      payees: payees
+    };
+  });
+  return { debts: debts, grandTotal: Math.round(grandTotal), qrMap: qrMap };
+}
+
 function guiEmailTrucNhatHangNgay() {
   const todayIso = getTodayIso_(0);
   const tomorrowIso = getTodayIso_(1);
+  const sbRooms = loadAllRoomsFromSupabase_();
+  if (sbRooms) {
+    for (let r = 0; r < sbRooms.length; r++) {
+      if (MailApp.getRemainingDailyQuota() < 2) break;
+      const room = sbRooms[r];
+      if (!isRoomActiveForAutoEmail_(room)) continue;
+      const membersById = {};
+      (room.members || []).forEach(function (m) { if (m && m.id) membersById[m.id] = m; });
+      const sched = Array.isArray(room.schedule) ? room.schedule : [];
+      sched.filter(function (item) { return item && item.date === todayIso && !item.done; }).forEach(function (item) {
+        const m = membersById[item.memberId];
+        if (m && m.email) {
+          trySendDutyEmail_(m.email, m.name || 'Bạn', room.roomName, item.date, item.taskName || 'Trực nhật', false);
+        }
+      });
+      if (CONFIG.REMIND_TOMORROW_DUTY) {
+        sched.filter(function (item) { return item && item.date === tomorrowIso && !item.done; }).forEach(function (item) {
+          const m = membersById[item.memberId];
+          if (m && m.email) {
+            trySendDutyEmail_(m.email, m.name || 'Bạn', room.roomName, item.date, item.taskName || 'Trực nhật', true);
+          }
+        });
+      }
+    }
+    return;
+  }
   const allRooms = getAllConfiguredRooms_();
 
   for (let r = 0; r < allRooms.length; r++) {
@@ -293,39 +620,51 @@ function guiEmailTrucNhatHangNgay() {
       break;
     }
     const roomCode = allRooms[r];
-    const roomName = getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
-    const schedule = readScheduleSheet_(roomCode);
+    const live = loadLiveRoomFromSheet_(roomCode);
+    const roomName = (live && live.roomName) || getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
+    const schedule = live && Array.isArray(live.schedule) ? buildScheduleRows_(live) : readScheduleSheet_(roomCode);
 
-    const todayItem = schedule.find(function (item) { return item.date === todayIso; });
-    const tomorrowItem = schedule.find(function (item) { return item.date === tomorrowIso; });
-
-    if (todayItem && !todayItem.done && todayItem.memberEmail) {
-      sendDutyEmail_(
-        todayItem.memberEmail,
-        todayItem.memberName,
-        roomName,
-        todayItem.date,
-        todayItem.taskName,
-        false
-      );
-    }
-
-    if (CONFIG.REMIND_TOMORROW_DUTY && tomorrowItem && tomorrowItem.memberEmail) {
-      sendDutyEmail_(
-        tomorrowItem.memberEmail,
-        tomorrowItem.memberName,
-        roomName,
-        tomorrowItem.date,
-        tomorrowItem.taskName,
-        true
-      );
-    }
+    // Một ngày có thể có nhiều việc cho nhiều người: nhắc đủ mọi người chưa làm xong
+    const remind = function (dateIso, isTomorrow) {
+      schedule.filter(function (item) { return item.date === dateIso && !item.done && item.memberEmail; }).forEach(function (item) {
+        trySendDutyEmail_(item.memberEmail, item.memberName, roomName, item.date, item.taskName, isTomorrow);
+      });
+    };
+    remind(todayIso, false);
+    if (CONFIG.REMIND_TOMORROW_DUTY) remind(tomorrowIso, true);
   }
 }
 
 function guiEmailDongTienDinhKy() {
   const now = new Date();
   const todayIso = getTodayIso_(0);
+  const sbRooms = loadAllRoomsFromSupabase_();
+  if (sbRooms) {
+    const fmtIso = function (d) { return Utilities.formatDate(d, 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd'); };
+    for (let r = 0; r < sbRooms.length; r++) {
+      if (MailApp.getRemainingDailyQuota() < 2) break;
+      const room = sbRooms[r];
+      if (!isRoomActiveForAutoEmail_(room)) continue;
+      const dueDay = Number(room.paymentDueDay || 5);
+      const dueThisMonth = new Date(now.getFullYear(), now.getMonth(), dueDay);
+      const dueNextMonth = new Date(now.getFullYear(), now.getMonth() + 1, dueDay);
+      const remindBeforeThis = new Date(dueThisMonth.getTime()); remindBeforeThis.setDate(remindBeforeThis.getDate() - CONFIG.REMIND_DAYS_BEFORE_DUE);
+      const remindBeforeNext = new Date(dueNextMonth.getTime()); remindBeforeNext.setDate(remindBeforeNext.getDate() - CONFIG.REMIND_DAYS_BEFORE_DUE);
+      const overdueDate = new Date(dueThisMonth.getTime()); overdueDate.setDate(overdueDate.getDate() + 2);
+      const isRemindBefore = todayIso === fmtIso(remindBeforeThis) || todayIso === fmtIso(remindBeforeNext);
+      const isDueDay = todayIso === fmtIso(dueThisMonth);
+      const isOverdue = todayIso === fmtIso(overdueDate);
+      if (!isRemindBefore && !isDueDay && !isOverdue) continue;
+      const monthStr = getCurrentMonthKey_();
+      const computed = computeRoomDebtsFromState_(room, monthStr);
+      if (!computed.debts.length) continue;
+      let urgency = 'Sắp đến hạn đóng tiền (Còn ' + CONFIG.REMIND_DAYS_BEFORE_DUE + ' ngày)';
+      if (isDueDay) urgency = 'Hôm nay là hạn chót đóng tiền (Ngày ' + dueDay + ')';
+      else if (isOverdue) urgency = 'Nhắc lại: Đã quá hạn đóng tiền (Ngày ' + dueDay + ')';
+      sendPaymentEmailsToDebts_(room.roomName, monthStr, dueDay, buildRoomMoneySnapshot_(room).grandTotal, computed.debts, urgency, computed.qrMap);
+    }
+    return;
+  }
   const allRooms = getAllConfiguredRooms_();
 
   for (let r = 0; r < allRooms.length; r++) {
@@ -334,7 +673,9 @@ function guiEmailDongTienDinhKy() {
       break;
     }
     const roomCode = allRooms[r];
-    const dueDay = Number(getRoomConfigValue_(roomCode, 'paymentDueDay', '5'));
+    const live = loadLiveRoomFromSheet_(roomCode);
+    const snap = live ? buildRoomMoneySnapshot_(live) : null;
+    const dueDay = snap ? snap.dueDay : Number(getRoomConfigValue_(roomCode, 'paymentDueDay', '5'));
 
     // Tính chính xác ngày nhắc trước hạn (kể cả khi dueDay = 1 hoặc 2, tự lùi sang cuối tháng trước)
     const dueThisMonth = new Date(now.getFullYear(), now.getMonth(), dueDay);
@@ -353,12 +694,12 @@ function guiEmailDongTienDinhKy() {
 
     if (!isRemindBefore && !isDueDay && !isOverdue) continue;
 
-    const debts = readDebtsSheet_(roomCode);
+    const debts = snap ? snap.debts : readDebtsSheet_(roomCode);
     if (!debts.length) continue;
 
-    const roomName = getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
-    const monthStr = getRoomConfigValue_(roomCode, 'month', getCurrentMonthKey_());
-    const grandTotal = Number(getRoomConfigValue_(roomCode, 'grandTotal', '0'));
+    const roomName = snap ? snap.roomName : getRoomConfigValue_(roomCode, 'roomName', 'Phòng của tôi');
+    const monthStr = snap ? snap.month : getRoomConfigValue_(roomCode, 'month', getCurrentMonthKey_());
+    const grandTotal = snap ? snap.grandTotal : Number(getRoomConfigValue_(roomCode, 'grandTotal', '0'));
     const qrMap = readQrMap_(roomCode);
 
     let urgency = `Sắp đến hạn đóng tiền (Còn ${CONFIG.REMIND_DAYS_BEFORE_DUE} ngày)`;
@@ -404,10 +745,15 @@ function caiDatLichTuDong() {
 // 7. GỬI EMAIL HTML KÈM NHÚNG ẢNH MÃ QR CHUYỂN KHOẢN (INLINE CID)
 // ============================================================================
 
+// Trả về số thư đã gửi thật. Một địa chỉ hỏng không làm những người còn lại mất thư.
 function sendPaymentEmailsToDebts_(roomName, monthStr, dueDay, grandTotal, debts, headline, qrMap) {
+  const count = { sent: 0, failed: 0, skippedQuota: 0 };
   debts.forEach(function (d) {
     if (!d.memberEmail) return;
-    if (MailApp.getRemainingDailyQuota() < 1) return;
+    if (MailApp.getRemainingDailyQuota() < 1) {
+      count.skippedQuota += 1;
+      return;
+    }
 
     const inlineImages = {};
     const payees = Array.isArray(d.payees) && d.payees.length
@@ -463,7 +809,7 @@ function sendPaymentEmailsToDebts_(roomName, monthStr, dueDay, grandTotal, debts
          <div style="font-size:22px;font-weight:800;color:#c2410c;margin-top:4px">${formatVND_(d.amountOwed)}</div>
          <div style="font-size:13px;color:#475569;margin-top:6px">
            • Hạn đóng tiền: <b>Ngày ${dueDay} hàng tháng</b><br>
-           • Số khoản chưa thanh toán: <b>${d.itemCount || 1} khoản</b><br>
+           • Số khoản chưa thanh toán: <b>${d.unpaidCount || d.itemCount || 1} khoản</b><br>
            • Tổng chi cả phòng tháng ${escapeHtml_(monthStr)}: <b>${formatVND_(grandTotal)}</b>
          </div>
        </div>
@@ -482,8 +828,27 @@ function sendPaymentEmailsToDebts_(roomName, monthStr, dueDay, grandTotal, debts
     if (Object.keys(inlineImages).length > 0) {
       options.inlineImages = inlineImages;
     }
-    MailApp.sendEmail(options);
+    try {
+      MailApp.sendEmail(options);
+      count.sent += 1;
+    } catch (e) {
+      count.failed += 1;
+      Logger.log('Không gửi được Email nhắc đóng tiền: ' + e);
+    }
   });
+  return count;
+}
+
+// Dùng cho lịch gửi tự động: hết hạn mức hoặc một địa chỉ hỏng thì bỏ qua người đó, không dừng cả lượt
+function trySendDutyEmail_(toEmail, memberName, roomName, dateIso, taskName, isTomorrow) {
+  if (MailApp.getRemainingDailyQuota() < 1) return false;
+  try {
+    sendDutyEmail_(toEmail, memberName, roomName, dateIso, taskName, isTomorrow);
+    return true;
+  } catch (e) {
+    Logger.log('Không gửi được Email nhắc trực nhật: ' + e);
+    return false;
+  }
 }
 
 function sendDutyEmail_(toEmail, memberName, roomName, dateIso, taskName, isTomorrow) {
@@ -824,15 +1189,75 @@ function jsonResponse_(obj) {
 // 9. XÁC MINH GMAIL BẰNG MÃ OTP 6 SỐ (CHỐNG HTML INJECTION & CHỐNG DÒ MÃ)
 // ============================================================================
 
+// Chỉ in một trong các câu có sẵn. Nếu in chữ do máy khách gửi lên thì người lạ mượn được Gmail của web để phát tán link.
+function otpPurposeLabel_(raw) {
+  const p = String(raw || '').trim();
+  if (p.indexOf('Khôi phục mật khẩu') === 0) return 'Khôi phục mật khẩu RoomMate Hub';
+  if (p.indexOf('Đăng ký') === 0) return 'Đăng ký tài khoản RoomMate Hub';
+  if (p.indexOf('Xác nhận thành viên') === 0) return 'Xác nhận thành viên phòng trên RoomMate Hub';
+  if (p.indexOf('Xác thực chỉnh sửa') === 0) return 'Xác thực chỉnh sửa thông tin tài khoản RoomMate Hub';
+  return 'Xác minh Email RoomMate Hub';
+}
+
+// Đếm số mã gửi trong ngày cho Gmail chưa gắn tài khoản. CacheService chỉ nhớ tối đa 6 giờ nên phải lưu ở Script Properties.
+function takeNewOtpSlotToday_() {
+  const props = PropertiesService.getScriptProperties();
+  const today = getTodayIso_(0);
+  const saved = String(props.getProperty('OTP_DAY_COUNT') || '').split('|');
+  const used = saved[0] === today ? (Number(saved[1]) || 0) : 0;
+  if (used >= CONFIG.OTP_MAX_NEW_PER_DAY) return false;
+  props.setProperty('OTP_DAY_COUNT', today + '|' + (used + 1));
+  return true;
+}
+
 function handleSendEmailOtp_(data) {
-  const email = String(data.email || '').trim().toLowerCase();
-  const name = escapeHtml_(String(data.name || 'bạn').trim());
-  const purpose = escapeHtml_(String(data.purpose || 'Xác minh Email RoomMate Hub').trim());
+  let email = String(data.email || '').trim().toLowerCase();
+  let rawName = 'bạn'; // chỉ dùng tên lưu trên máy chủ, không dùng tên do máy khách gửi lên
+  let isAccountEmail = false;
+
+  // Nếu gửi OTP đặt lại mật khẩu qua resetPhone -> tự tra email thật trên máy chủ để không lộ email ra client
+  if (data && data.resetPhone) {
+    let dbEmail = '';
+    const rPhone = normalizePhoneServer_(data.resetPhone);
+    const sbCfg = getSupabaseConfig_();
+    if (sbCfg && rPhone) {
+      const uRes = supabaseRequest_(sbCfg, 'get', 'rm_users?select=name,email&phone=eq.' + encodeURIComponent(rPhone) + '&limit=1');
+      if (uRes.ok && Array.isArray(uRes.data) && uRes.data.length) {
+        dbEmail = String(uRes.data[0].email || '').trim().toLowerCase();
+        if (uRes.data[0].name) rawName = String(uRes.data[0].name).trim();
+      }
+    } else if (rPhone) {
+      const sheet = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a');
+      const vals = sheet.getDataRange().getValues();
+      for (let i = 1; i < vals.length; i++) {
+        if (normalizePhoneServer_(vals[i][2]) === rPhone) {
+          dbEmail = String(vals[i][3] || '').trim().toLowerCase();
+          if (vals[i][1]) rawName = String(vals[i][1]).trim();
+          break;
+        }
+      }
+    }
+    if (dbEmail) {
+      email = dbEmail;
+      isAccountEmail = true;
+    }
+  }
+
+  // Nếu là OTP sửa hồ sơ -> bắt buộc đã đăng nhập
+  const otpActor = verifySessionToken_(data && data.sessionToken);
+  if (data && data.requireAuth && !otpActor) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để yêu cầu mã OTP.' };
+  }
+  if (otpActor && otpActor.email && otpActor.email === email) isAccountEmail = true;
+
+  const name = escapeHtml_(rawName);
+  const purpose = escapeHtml_(otpPurposeLabel_(data && data.purpose));
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
-    return { ok: false, error: 'Địa chỉ Email không hợp lệ.' };
+    return { ok: false, error: 'Địa chỉ Email không hợp lệ hoặc tài khoản chưa gắn Email.' };
   }
-  if (MailApp.getRemainingDailyQuota() < 1) {
+  const quotaLeft = MailApp.getRemainingDailyQuota();
+  if (quotaLeft < 1 || (!isAccountEmail && quotaLeft <= CONFIG.OTP_RESERVED_QUOTA)) {
     return { ok: false, error: 'Hệ thống đã chạm giới hạn gửi Gmail hôm nay. Vui lòng thử lại ngày mai.' };
   }
 
@@ -841,6 +1266,22 @@ function handleSendEmailOtp_(data) {
   if (cache.get(rateKey)) {
     return { ok: false, error: 'Vui lòng chờ 60 giây trước khi yêu cầu gửi lại mã OTP.' };
   }
+  const emailKey = 'otp_6h_' + email;
+  const emailCount = Number(cache.get(emailKey) || '0');
+  if (emailCount >= CONFIG.OTP_MAX_PER_EMAIL) {
+    return { ok: false, error: 'Gmail này đã nhận quá nhiều mã OTP. Vui lòng thử lại sau vài giờ.' };
+  }
+  // Đếm riêng người đã có tài khoản, để người lạ xin mã hàng loạt không làm tắc việc khôi phục mật khẩu
+  const globalKey = isAccountEmail ? 'otp_global_10m_acc' : 'otp_global_10m';
+  const globalCount = Number(cache.get(globalKey) || '0');
+  if (globalCount >= 20) {
+    return { ok: false, error: 'Hệ thống đang nhận quá nhiều yêu cầu OTP. Vui lòng thử lại sau ít phút.' };
+  }
+  if (!isAccountEmail && !takeNewOtpSlotToday_()) {
+    return { ok: false, error: 'Hôm nay hệ thống đã gửi quá nhiều mã xác minh. Vui lòng thử lại ngày mai.' };
+  }
+  cache.put(globalKey, String(globalCount + 1), 600);
+  cache.put(emailKey, String(emailCount + 1), 21600);
 
   const code = String(Math.floor(100000 + Math.random() * 900000));
   cache.put('otp_code_' + email, code, 600);
@@ -869,6 +1310,119 @@ function handleSendEmailOtp_(data) {
   });
 
   return { ok: true, sent: true };
+}
+
+
+// ============================================================================
+// SESSION TOKEN BẢO MẬT (HMAC-SHA256 KÝ BẰNG KHÓA CHỈ CÓ TRÊN SERVER)
+// ============================================================================
+function getSessionSigningSecret_() {
+  const props = PropertiesService.getScriptProperties();
+  return String(
+    props.getProperty('SESSION_SECRET') ||
+    props.getProperty('SUPABASE_SERVICE_ROLE_KEY') ||
+    props.getProperty('SUPABASE_SECRET_KEY') ||
+    props.getProperty('API_SECRET') ||
+    'rmh_fallback_secret'
+  ).trim();
+}
+
+function hmacSha256Hex_(message, secret) {
+  const sigBytes = Utilities.computeHmacSha256Signature(String(message || ''), String(secret || ''), Utilities.Charset.UTF_8);
+  return sigBytes.map(function (b) {
+    return ('0' + (b & 0xFF).toString(16)).slice(-2);
+  }).join('');
+}
+
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Đổi mật khẩu xong thì mọi phiên cấp TRƯỚC thời điểm đó hết hiệu lực (người đang cầm phiên cũ phải đăng nhập lại)
+function revokeSessionsOfUser_(uid) {
+  const id = String(uid || '').trim();
+  if (!id) return;
+  const now = Date.now();
+  try {
+    const props = PropertiesService.getScriptProperties();
+    props.setProperty('PWRESET_' + id, String(now));
+    CacheService.getScriptCache().put('pwreset_' + id, String(now), 3600);
+    // Mốc cũ hơn 30 ngày không cần nữa vì phiên cấp trước đó đã tự hết hạn
+    const all = props.getProperties();
+    Object.keys(all).forEach(function (k) {
+      if (k.indexOf('PWRESET_') === 0 && Number(all[k]) < now - SESSION_TTL_MS) props.deleteProperty(k);
+    });
+  } catch (e) {
+    Logger.log('revokeSessionsOfUser_ error: ' + e);
+  }
+}
+
+function getSessionsRevokedAt_(uid) {
+  const id = String(uid || '').trim();
+  if (!id) return 0;
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('pwreset_' + id);
+  if (cached !== null && cached !== undefined) return Number(cached) || 0;
+  const saved = Number(PropertiesService.getScriptProperties().getProperty('PWRESET_' + id) || '0') || 0;
+  cache.put('pwreset_' + id, String(saved), 3600);
+  return saved;
+}
+
+function issueSessionToken_(user) {
+  if (!user) return '';
+  const payloadObj = {
+    uid: String(user.id || '').trim(),
+    phone: normalizePhoneServer_(user.phone || ''),
+    email: String(user.email || '').trim().toLowerCase(),
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  const payloadB64 = Utilities.base64EncodeWebSafe(JSON.stringify(payloadObj));
+  const sig = hmacSha256Hex_(payloadB64, getSessionSigningSecret_());
+  return payloadB64 + '.' + sig;
+}
+
+function verifySessionToken_(token) {
+  const raw = String(token || '').trim();
+  const dot = raw.indexOf('.');
+  if (dot <= 0) return null;
+  const payloadB64 = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const expected = hmacSha256Hex_(payloadB64, getSessionSigningSecret_());
+  if (sig !== expected) return null;
+  try {
+    const jsonStr = Utilities.newBlob(Utilities.base64DecodeWebSafe(payloadB64)).getDataAsString('UTF-8');
+    const obj = JSON.parse(jsonStr);
+    if (!obj || !obj.exp || Number(obj.exp) < Date.now()) return null;
+    if (Number(obj.exp) - SESSION_TTL_MS < getSessionsRevokedAt_(obj.uid)) return null;
+    return {
+      uid: String(obj.uid || '').trim(),
+      phone: normalizePhoneServer_(obj.phone || ''),
+      email: String(obj.email || '').trim().toLowerCase()
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function isActorMemberOfRoom_(room, actor) {
+  if (!room || !actor) return false;
+  const members = Array.isArray(room.members) ? room.members : [];
+  return members.some(function (m) {
+    if (!m) return false;
+    const mPhone = normalizePhoneServer_(m.phone || '');
+    const mUid = String(m.userId || '').trim();
+    return (actor.uid && mUid && mUid === actor.uid) || (actor.phone && mPhone && mPhone === actor.phone);
+  });
+}
+
+// Quản trị viên nhận diện bằng MÃ TÀI KHOẢN (id do máy chủ cấp, nằm trong phiên đăng nhập đã ký).
+// Đặt trong Script Properties: ADMIN_USER_IDS = id1,id2 — chưa đặt thì không ai là quản trị viên.
+function isActorServerAdmin_(actor) {
+  const uid = String((actor && actor.uid) || '').trim();
+  if (!uid) return false;
+  return String(PropertiesService.getScriptProperties().getProperty('ADMIN_USER_IDS') || '')
+    .split(',')
+    .map(function (s) { return s.trim(); })
+    .filter(Boolean)
+    .indexOf(uid) !== -1;
 }
 
 function handleVerifyEmailOtp_(data) {
@@ -973,6 +1527,32 @@ function sha256SaltedServer_(secret, salt) {
   return 'sha256_' + hex;
 }
 
+// Giờ tạo nằm sẵn trong mã do web sinh ra, dạng h_1700000000000_5_abcd
+function idTimeMs_(item) {
+  const m = String((item && item.id) || '').match(/_(\d{13})(?:_|$)/);
+  return m ? Number(m[1]) : 0;
+}
+
+// Dùng cho danh sách "mới nhất đứng đầu" (lịch sử, note, góp ý, xin vào phòng): mục mới phải chen đúng chỗ theo giờ tạo.
+// Nếu nối xuống cuối như mergeArrayById_ thì khi danh sách bị cắt bớt, mục vừa ghi lại là mục bị mất.
+function mergeNewestFirst_(serverArr, incomingArr, deletedMap) {
+  const onServer = {};
+  (Array.isArray(serverArr) ? serverArr : []).forEach(function (it) { if (it && it.id) onServer[String(it.id)] = true; });
+  const merged = mergeArrayById_(serverArr, incomingArr, deletedMap);
+  const isAdded = function (it) { return !onServer[String(it.id)]; };
+  const hasTime = function (it) { return idTimeMs_(it) > 0; };
+  // Mục thêm vào mà không rõ giờ thì để cuối như trước
+  const out = merged.filter(function (it) { return !isAdded(it) || !hasTime(it); });
+  const added = merged.filter(function (it) { return isAdded(it) && hasTime(it); });
+  const now = Date.now();
+  for (let i = added.length - 1; i >= 0; i--) {
+    const ts = Math.min(idTimeMs_(added[i]), now);
+    const pos = out.findIndex(function (it) { return idTimeMs_(it) <= ts; });
+    out.splice(pos === -1 ? out.length : pos, 0, added[i]);
+  }
+  return out;
+}
+
 function mergeArrayById_(serverArr, incomingArr, deletedMap, mergeItemFn) {
   const sArr = Array.isArray(serverArr) ? serverArr : [];
   const iArr = Array.isArray(incomingArr) ? incomingArr : [];
@@ -1005,66 +1585,826 @@ function mergeArrayById_(serverArr, incomingArr, deletedMap, mergeItemFn) {
   return order.map(function (id) { return byId[id]; });
 }
 
-function mergeExpenseItems_(serverExp, incomingExp) {
-  const mergedPaid = {};
+function mergeExpenseItems_(serverExp, incomingExp, dirty, staleClient) {
   const sPaid = (serverExp && serverExp.paidMap && typeof serverExp.paidMap === 'object') ? serverExp.paidMap : {};
   const iPaid = (incomingExp && incomingExp.paidMap && typeof incomingExp.paidMap === 'object') ? incomingExp.paidMap : {};
-  Object.keys(sPaid).forEach(function (k) { mergedPaid[k] = sPaid[k]; });
-  Object.keys(iPaid).forEach(function (k) {
-    if (iPaid[k] === true || mergedPaid[k] !== true) mergedPaid[k] = iPaid[k];
-  });
-
-  const mergedProofs = {};
   const sProofs = (serverExp && serverExp.paymentProofs && typeof serverExp.paymentProofs === 'object') ? serverExp.paymentProofs : {};
   const iProofs = (incomingExp && incomingExp.paymentProofs && typeof incomingExp.paymentProofs === 'object') ? incomingExp.paymentProofs : {};
-  Object.keys(sProofs).forEach(function (k) { mergedProofs[k] = sProofs[k]; });
-  Object.keys(iProofs).forEach(function (k) { mergedProofs[k] = iProofs[k]; });
+  const sTsMap = (serverExp && serverExp.paidUpdatedAt && typeof serverExp.paidUpdatedAt === 'object') ? serverExp.paidUpdatedAt : {};
+  const iTsMap = (incomingExp && incomingExp.paidUpdatedAt && typeof incomingExp.paidUpdatedAt === 'object') ? incomingExp.paidUpdatedAt : {};
+  const dirtyPaidKeys = (dirty && Array.isArray(dirty.paidKeys)) ? dirty.paidKeys : null;
+  const expId = String((serverExp && serverExp.id) || (incomingExp && incomingExp.id) || '');
 
-  return Object.assign({}, serverExp, incomingExp, {
+  const mergedPaid = {};
+  const mergedProofs = {};
+  const mergedTs = {};
+  const allKeys = {};
+  Object.keys(sPaid).concat(Object.keys(iPaid), Object.keys(sProofs), Object.keys(iProofs), Object.keys(sTsMap), Object.keys(iTsMap)).forEach(function (k) {
+    if (k) allKeys[k] = true;
+  });
+
+  Object.keys(allKeys).forEach(function (k) {
+    const pairKey = expId + '|' + String(k);
+    const isDirtyPair = !!(dirtyPaidKeys && dirtyPaidKeys.indexOf(pairKey) !== -1);
+    const sTs = Number(sTsMap[k] || (sProofs[k] && sProofs[k].updatedAt) || 0);
+    const iTs = Number(iTsMap[k] || (iProofs[k] && iProofs[k].updatedAt) || 0);
+    if (isDirtyPair) {
+      if (k in iPaid) mergedPaid[k] = iPaid[k];
+      else if (k in sPaid) mergedPaid[k] = sPaid[k];
+      if (k in iProofs) mergedProofs[k] = iProofs[k];
+      mergedTs[k] = Math.max(Date.now(), sTs + 1, iTs);
+    } else if (dirtyPaidKeys && staleClient) {
+      if (k in sPaid) mergedPaid[k] = sPaid[k];
+      else if (k in iPaid) mergedPaid[k] = iPaid[k];
+      if (k in sProofs) mergedProofs[k] = sProofs[k];
+      if (sTs) mergedTs[k] = sTs;
+    } else if (iTs > sTs) {
+      if (k in iPaid) mergedPaid[k] = iPaid[k];
+      else if (k in sPaid) mergedPaid[k] = sPaid[k];
+      if (k in iProofs) mergedProofs[k] = iProofs[k];
+      mergedTs[k] = iTs;
+    } else if (sTs > iTs) {
+      if (k in sPaid) mergedPaid[k] = sPaid[k];
+      else if (k in iPaid) mergedPaid[k] = iPaid[k];
+      if (k in sProofs) mergedProofs[k] = sProofs[k];
+      mergedTs[k] = sTs;
+    } else {
+      const pStatus = iProofs[k] && iProofs[k].status;
+      if (iPaid[k] === false && (pStatus === 'reverted' || pStatus === 'rejected')) {
+        mergedPaid[k] = false;
+      } else if (sPaid[k] === true || iPaid[k] === true) {
+        mergedPaid[k] = true;
+      } else if (k in iPaid) {
+        mergedPaid[k] = iPaid[k];
+      } else if (k in sPaid) {
+        mergedPaid[k] = sPaid[k];
+      }
+      if (k in iProofs) mergedProofs[k] = iProofs[k];
+      else if (k in sProofs) mergedProofs[k] = sProofs[k];
+      if (sTs || iTs) mergedTs[k] = Math.max(sTs, iTs);
+    }
+  });
+
+  const baseExp = staleClient ? Object.assign({}, incomingExp, serverExp) : Object.assign({}, serverExp, incomingExp);
+  return Object.assign({}, baseExp, {
     paidMap: mergedPaid,
-    paymentProofs: mergedProofs
+    paymentProofs: mergedProofs,
+    paidUpdatedAt: mergedTs
   });
 }
 
-function mergeRoomStates_(serverRoom, incomingRoom, deletedIds) {
+function maskName_(name) {
+  const s = String(name || '').trim();
+  if (!s) return '***';
+  return s.split(/\s+/).map(function (w) {
+    return w.length <= 1 ? '*' : (w.charAt(0) + '***');
+  }).join(' ');
+}
+
+function maskEmail_(email) {
+  const s = String(email || '').trim().toLowerCase();
+  const idx = s.indexOf('@');
+  if (idx <= 0) return '';
+  const local = s.slice(0, idx);
+  const domain = s.slice(idx);
+  return (local.length <= 2 ? local.charAt(0) + '***' : local.slice(0, 2) + '***') + domain;
+}
+
+function isActorRoomOwner_(room, actor) {
+  if (!room || !actor) return false;
+  const members = Array.isArray(room.members) ? room.members : [];
+  if (!members.length) return false;
+  const owner = members.find(function (m) { return m && m.id === room.ownerMemberId; }) || members[0];
+  if (!owner) return false;
+  const aId = String(actor.uid || actor.id || '').trim();
+  const aPhone = normalizePhoneServer_(actor.phone || '');
+  if (aId && owner.userId && String(owner.userId).trim() === aId) return true;
+  const oPhone = normalizePhoneServer_(owner.phone || '');
+  return !!(aPhone && oPhone && oPhone === aPhone);
+}
+
+// Thành viên đang thực hiện thao tác, xác định theo phiên đăng nhập đã ký (không theo dữ liệu máy khách gửi lên)
+function findActorMember_(room, actor) {
+  const aId = String((actor && actor.uid) || '').trim();
+  const aPhone = normalizePhoneServer_((actor && actor.phone) || '');
+  return (room && Array.isArray(room.members) ? room.members : []).find(function (m) {
+    if (!m) return false;
+    return (aId && m.userId && String(m.userId).trim() === aId) ||
+           (aPhone && normalizePhoneServer_(m.phone) === aPhone);
+  }) || null;
+}
+
+// Chặn giả danh trong chat: tên người gửi của tin MỚI do máy chủ ghi theo phiên đăng nhập, tin đã lưu thì không ai sửa được.
+// Phải chạy TRƯỚC mergeRoomStates_ (bước gộp gắn serverTs cho mọi tin nên sau đó không phân biệt được tin mới).
+function verifyIncomingChat_(serverRoom, incomingMsgs, actor) {
+  if (!Array.isArray(incomingMsgs)) return incomingMsgs;
+  const me = findActorMember_(serverRoom, actor);
+  if (!me) return incomingMsgs;
+  const timeOf = function (m) { return Number(m.serverTs || 0) || Date.parse(String(m.createdAt || '')) || 0; };
+  const saved = (Array.isArray(serverRoom.roomChatMessages) ? serverRoom.roomChatMessages : []).filter(function (m) { return m && m.id; });
+  const savedById = {};
+  let oldest = 0;
+  saved.forEach(function (m) {
+    savedById[String(m.id)] = m;
+    const ts = timeOf(m);
+    if (ts > 0 && (!oldest || ts < oldest)) oldest = ts;
+  });
+  const actorPhone = normalizePhoneServer_(actor.phone || '');
+  const myPhone = normalizePhoneServer_(me.phone || '') || actorPhone;
+  const out = [];
+  incomingMsgs.forEach(function (msg) {
+    if (!msg || typeof msg !== 'object' || !msg.id) return;
+    const known = savedById[String(msg.id)];
+    if (known) { out.push(known); return; }
+    // Đã từng nằm trên máy chủ rồi bị xóa hoặc bị cắt bớt vì quá dài: máy cũ gửi lại thì bỏ qua
+    if (saved.length && msg.serverTs) return;
+    const next = Object.assign({}, msg);
+    delete next.byName;
+    delete next.onBehalfOf;
+    if (msg.isBot || msg.kind === 'bot_text' || msg.senderPhone === 'bot') {
+      // Bot chạy trên máy người dùng nên máy chủ ghi lại ai đã gọi bot
+      next.isBot = true;
+      next.senderName = 'RoomMateBot';
+      next.senderPhone = 'bot';
+      next.byName = String(me.name || '');
+    } else {
+      const claimed = normalizePhoneServer_(msg.senderPhone || '');
+      const other = (claimed && claimed !== myPhone && claimed !== actorPhone)
+        ? serverRoom.members.find(function (m) { return m && m.id !== me.id && normalizePhoneServer_(m.phone) === claimed; })
+        : null;
+      if (other) {
+        if (oldest && timeOf(msg) < oldest) return; // tin cũ của người khác còn sót trên máy này
+        // Hai người dùng chung máy: tin soạn lúc mất mạng được gửi bằng tài khoản của người đăng nhập sau
+        next.onBehalfOf = String(other.name || '');
+      }
+      next.senderName = String(me.name || 'Thành viên');
+      next.senderPhone = myPhone;
+    }
+    next.serverTs = timeOf(msg) || Date.now();
+    out.push(next);
+  });
+  return out;
+}
+
+// Máy gửi hộ còn hiện tên cũ (chưa có nhãn "gửi hộ") thì phải trả dữ liệu phòng về để máy đó hiện đúng
+function hasStaleChatLabel_(sentMsgs, checkedMsgs) {
+  if (!Array.isArray(sentMsgs) || !Array.isArray(checkedMsgs)) return false;
+  const labelById = {};
+  checkedMsgs.forEach(function (m) { if (m && m.id) labelById[String(m.id)] = String(m.onBehalfOf || ''); });
+  return sentMsgs.some(function (m) {
+    const label = m && m.id ? labelById[String(m.id)] : undefined;
+    return label !== undefined && label !== String(m.onBehalfOf || '');
+  });
+}
+
+// Web chèn thẳng mã người tham gia và số phần chia vào trang, nên chỉ lưu mã sạch và giá trị là số (chặn chèn mã độc).
+function sanitizeExpenseKeys_(room) {
+  if (!room || !Array.isArray(room.expenses)) return;
+  const unsafe = /[<>"'&]/;
+  const numbersOnly = function (obj) {
+    const out = {};
+    Object.keys(obj).forEach(function (k) {
+      const v = obj[k];
+      if (!unsafe.test(k) && (typeof v === 'number' || typeof v === 'string') && isFinite(Number(v))) out[k] = v;
+    });
+    return out;
+  };
+  room.expenses = room.expenses.map(function (e) {
+    if (!e || typeof e !== 'object') return e;
+    const next = Object.assign({}, e);
+    if (Array.isArray(e.participants)) next.participants = e.participants.filter(function (p) { return !unsafe.test(String(p)); });
+    ['splitWeights', 'customShares'].forEach(function (k) {
+      if (e[k] && typeof e[k] === 'object') next[k] = numbersOnly(e[k]);
+    });
+    return next;
+  });
+}
+
+// Dùng chung cho Supabase và Google Sheets, chạy ngay trước khi lưu
+function normalizeRoomChatTimes_(room) {
+  if (!room) return;
+  const nowMs = Date.now();
+  if (Number(room.chatClearedAt || 0) > nowMs) room.chatClearedAt = nowMs;
+  if (!Array.isArray(room.roomChatMessages)) return;
+  const chatTime = function (msg) { return Number((msg && msg.serverTs) || 0) || Date.parse(String((msg && msg.createdAt) || '')) || 0; };
+  // Giờ tin nhắn không được vượt giờ máy chủ, nếu không thì "xóa chat" không xóa được tin đó
+  room.roomChatMessages.forEach(function (msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const ts = chatTime(msg);
+    if (!(ts > 0) || ts > nowMs) msg.serverTs = nowMs;
+  });
+  // Tin gửi lúc mất mạng phải nằm đúng thứ tự thời gian, không bị dồn xuống cuối
+  room.roomChatMessages.sort(function (a, b) { return chatTime(a) - chatTime(b); });
+}
+
+// Người tạo chuyến đi / khoản chi / dòng "đã trả" trong chuyến: ghi một lần lúc tạo, sau đó không ai đổi được
+function stampTripCreators_(serverRoom, finalRoom, actor) {
+  if (!Array.isArray(finalRoom.trips)) return;
+  const me = findActorMember_(serverRoom, actor);
+  const byId = function (list) {
+    const map = {};
+    (Array.isArray(list) ? list : []).forEach(function (x) { if (x && x.id) map[String(x.id)] = x; });
+    return map;
+  };
+  const stamp = function (item, saved) {
+    const next = Object.assign({}, item);
+    if (saved) {
+      if (saved.createdBy) next.createdBy = saved.createdBy;
+      else delete next.createdBy; // chuyến có từ trước khi lưu người tạo
+    } else {
+      next.createdBy = me ? me.id : ''; // không nhận tên người tạo do máy khách khai
+    }
+    return next;
+  };
+  const savedTrips = byId(serverRoom.trips);
+  finalRoom.trips = finalRoom.trips.map(function (trip) {
+    if (!trip || typeof trip !== 'object') return trip;
+    const savedTrip = savedTrips[String(trip.id)];
+    const next = stamp(trip, savedTrip);
+    if (Array.isArray(next.expenses)) {
+      const savedExps = byId(savedTrip && savedTrip.expenses);
+      next.expenses = next.expenses.map(function (x) {
+        return x && typeof x === 'object' ? stamp(x, savedExps[String(x.id)]) : x;
+      });
+    }
+    if (Array.isArray(next.payments)) {
+      const savedPays = byId(savedTrip && savedTrip.payments);
+      const hasOldFormat = !!(savedTrip && Array.isArray(savedTrip.settledIds) && savedTrip.settledIds.length);
+      next.payments = next.payments.map(function (p) {
+        if (!p || typeof p !== 'object') return p;
+        const saved = savedPays[String(p.id)];
+        if (saved) return saved; // dòng đã trả chỉ có thể hoàn tác, không sửa được số tiền hay tên
+        const isOldPayment = hasOldFormat && String(p.id || '').indexOf('tp_mig_') === 0;
+        return isOldPayment ? Object.assign({}, p, { createdBy: '' }) : stamp(p, null); // chuyển từ dạng lưu cũ: không rõ ai ghi
+      });
+    }
+    return next;
+  });
+}
+
+function enforceRoomWritePermissions_(serverRoom, finalRoom, actor) {
+  if (!serverRoom || !finalRoom || !actor) return finalRoom;
+  const isOwner = isActorRoomOwner_(serverRoom, actor);
+  const isOwnerOrDeputy = isActorOwnerOrDeputy_(serverRoom, { id: actor.uid, phone: actor.phone });
+  const aId = String(actor.uid || '').trim();
+  const aPhone = normalizePhoneServer_(actor.phone || '');
+
+  // Chỉ Chủ phòng mới được đổi quyền Chủ phòng / Phó phòng / feedbackAdmin
+  if (!isOwner) {
+    // Chủ phòng trên máy chủ (cùng cách xác định với isActorRoomOwner_) phải còn trong phòng và giữ nguyên danh tính
+    const sMembers = Array.isArray(serverRoom.members) ? serverRoom.members : [];
+    const sOwner = sMembers.find(function (m) { return m && m.id === serverRoom.ownerMemberId; }) || sMembers[0];
+    if (sOwner && sOwner.id) {
+      finalRoom.ownerMemberId = sOwner.id;
+      const fMembers = Array.isArray(finalRoom.members) ? finalRoom.members : [];
+      if (fMembers.some(function (m) { return m && m.id === sOwner.id; })) {
+        finalRoom.members = fMembers.map(function (m) {
+          if (!m || m.id !== sOwner.id) return m;
+          // Không khôi phục busyDays: Phó phòng được sửa hộ ngày bận của Chủ phòng
+          return Object.assign({}, m, {
+            userId: sOwner.userId,
+            name: sOwner.name,
+            phone: sOwner.phone,
+            email: sOwner.email,
+            qrImage: sOwner.qrImage
+          });
+        });
+      } else {
+        finalRoom.members = [sOwner].concat(fMembers);
+      }
+      if (Array.isArray(finalRoom._tombstones)) {
+        finalRoom._tombstones = finalRoom._tombstones.filter(function (id) { return String(id) !== String(sOwner.id); });
+      }
+    }
+    if (serverRoom.deputyMemberId !== undefined) finalRoom.deputyMemberId = serverRoom.deputyMemberId;
+    if (serverRoom.deputyMemberIds !== undefined) finalRoom.deputyMemberIds = serverRoom.deputyMemberIds;
+    if (serverRoom.feedbackAdmin !== undefined) finalRoom.feedbackAdmin = serverRoom.feedbackAdmin;
+    // Máy thành viên không giữ góp ý của người khác -> luôn lấy danh sách trên server, chỉ nhận thêm góp ý mới
+    if (!isActorServerAdmin_(actor)) {
+      const sFb = Array.isArray(serverRoom.feedbacks) ? serverRoom.feedbacks : [];
+      const skip = {};
+      sFb.forEach(function (f) { if (f && f.id) skip[String(f.id)] = true; });
+      (Array.isArray(finalRoom._tombstones) ? finalRoom._tombstones : []).forEach(function (id) { skip[String(id)] = true; });
+      const newFb = (Array.isArray(finalRoom.feedbacks) ? finalRoom.feedbacks : []).filter(function (f) {
+        return f && f.id && !skip[String(f.id)];
+      });
+      finalRoom.feedbacks = newFb.concat(sFb).slice(0, 80);
+    }
+  }
+
+  // Chỉ Chủ phòng / Phó phòng mới được đổi cài đặt phòng
+  if (!isOwnerOrDeputy) {
+    if (serverRoom.roomName !== undefined) finalRoom.roomName = serverRoom.roomName;
+    if (serverRoom.chatClearedAt !== undefined) finalRoom.chatClearedAt = serverRoom.chatClearedAt;
+    else delete finalRoom.chatClearedAt;
+    if (finalRoom._meta && typeof finalRoom._meta === 'object') {
+      if (serverRoom._meta && serverRoom._meta.chatClearedAtAt !== undefined) finalRoom._meta.chatClearedAtAt = serverRoom._meta.chatClearedAtAt;
+      else delete finalRoom._meta.chatClearedAtAt;
+    }
+    if (serverRoom.monthlyBudget !== undefined) finalRoom.monthlyBudget = serverRoom.monthlyBudget;
+    if (serverRoom.paymentDueDay !== undefined) finalRoom.paymentDueDay = serverRoom.paymentDueDay;
+    if (serverRoom.requireJoinApproval !== undefined) finalRoom.requireJoinApproval = serverRoom.requireJoinApproval;
+
+    // Thành viên thường không được sửa ngày bận / QR / thông tin của thành viên khác hoặc xóa thành viên khác
+    if (Array.isArray(serverRoom.members) && Array.isArray(finalRoom.members)) {
+      const incomingById = {};
+      finalRoom.members.forEach(function (m) { if (m && m.id) incomingById[m.id] = m; });
+      finalRoom.members = serverRoom.members.map(function (sm) {
+        if (!sm || !sm.id) return sm;
+        const isSelf = (aId && sm.userId && String(sm.userId).trim() === aId) ||
+                       (aPhone && normalizePhoneServer_(sm.phone) === aPhone);
+        if (isSelf && incomingById[sm.id]) {
+          const mine = incomingById[sm.id];
+          // SĐT và mã tài khoản là "chìa khóa" vào phòng: chỉ nhận khi đúng với phiên đăng nhập,
+          // nếu không thì thành viên ghi SĐT người lạ vào chỗ mình là người đó vào phòng không cần duyệt
+          return Object.assign({}, sm, mine, {
+            phone: aPhone && normalizePhoneServer_(mine.phone) === aPhone ? mine.phone : sm.phone,
+            userId: aId && String(mine.userId || '').trim() === aId ? aId : sm.userId
+          });
+        }
+        return sm;
+      });
+    }
+
+    // Tìm memberId của người đang thực hiện thao tác
+    const actorMember = (Array.isArray(serverRoom.members) ? serverRoom.members : []).find(function (sm) {
+      if (!sm) return false;
+      return (aId && sm.userId && String(sm.userId).trim() === aId) ||
+             (aPhone && normalizePhoneServer_(sm.phone) === aPhone);
+    });
+    const actorMemberId = actorMember ? String(actorMember.id || '') : '';
+
+    // Bảo vệ khoản chi (expenses): thành viên thường KHÔNG được xóa khoản chi của người khác
+    // và KHÔNG được tự đánh dấu đã đóng (paidMap=true / status='approved') trên khoản chi không phải mình ứng tiền
+    const sExpenses = Array.isArray(serverRoom.expenses) ? serverRoom.expenses : [];
+    const fExpenses = Array.isArray(finalRoom.expenses) ? finalRoom.expenses : [];
+    const fExpById = {};
+    fExpenses.forEach(function (e) { if (e && e.id) fExpById[String(e.id)] = e; });
+    const restoredIds = {};
+
+    const protectedExpenses = [];
+    // 1. Giữ lại các khoản chi từ server mà thành viên thường không có quyền xóa/sửa thanh toán
+    sExpenses.forEach(function (se) {
+      if (!se || !se.id) return;
+      const eid = String(se.id);
+      const isPayer = actorMemberId && String(se.payerId || '') === actorMemberId;
+      const isCreator = (actorMemberId && String(se.createdBy || '') === actorMemberId)
+        || (actor && actor.uid && String(se.createdBy || '') === String(actor.uid));
+      const fe = fExpById[eid];
+      if (!fe) {
+        if (!isPayer && !isCreator) {
+          // Chặn xóa khoản chi của người khác -> khôi phục nguyên bản
+          protectedExpenses.push(se);
+          restoredIds[eid] = true;
+        }
+        return;
+      }
+      if (isPayer) {
+        protectedExpenses.push(fe);
+        return;
+      }
+      // Thành viên thường không phải người ứng tiền: chỉ được gửi proof 'pending' cho chính mình, KHÔNG được đổi paidMap hoặc duyệt/từ chối
+      const safeProofs = Object.assign({}, (se.paymentProofs && typeof se.paymentProofs === 'object') ? se.paymentProofs : {});
+      const safeTs = Object.assign({}, (se.paidUpdatedAt && typeof se.paidUpdatedAt === 'object') ? se.paidUpdatedAt : {});
+      if (actorMemberId && !(se.paidMap && se.paidMap[actorMemberId] === true)) {
+        const myProof = fe.paymentProofs ? fe.paymentProofs[actorMemberId] : null;
+        const oldProof = safeProofs[actorMemberId];
+        const myTs = Number((fe.paidUpdatedAt && fe.paidUpdatedAt[actorMemberId]) || 0);
+        const isNewer = myTs > Number(safeTs[actorMemberId] || 0);
+        if (myProof && myProof.status === 'pending') {
+          safeProofs[actorMemberId] = myProof;
+          if (isNewer) safeTs[actorMemberId] = myTs;
+        } else if (!myProof && oldProof && oldProof.status === 'pending' && isNewer) {
+          // Chính người gửi bấm "Hủy thông báo chuyển khoản"
+          delete safeProofs[actorMemberId];
+          safeTs[actorMemberId] = myTs;
+        }
+      }
+      const safeExp = Object.assign({}, se, {
+        paidMap: Object.assign({}, (se.paidMap && typeof se.paidMap === 'object') ? se.paidMap : {}),
+        paidUpdatedAt: safeTs,
+        paymentProofs: safeProofs
+      });
+      protectedExpenses.push(safeExp);
+    });
+    // 2. Giữ lại các khoản chi MỚI do thành viên thường vừa tạo (chưa có trên server)
+    const sExpIds = {};
+    sExpenses.forEach(function (se) { if (se && se.id) sExpIds[String(se.id)] = true; });
+    fExpenses.forEach(function (fe) {
+      if (fe && fe.id && !sExpIds[String(fe.id)]) {
+        protectedExpenses.push(fe);
+      }
+    });
+    finalRoom.expenses = protectedExpenses;
+
+    if (Array.isArray(serverRoom.tasks)) {
+      finalRoom.tasks = serverRoom.tasks;
+      serverRoom.tasks.forEach(function (t) { if (t && t.id) restoredIds[String(t.id)] = true; });
+    }
+    if (Array.isArray(serverRoom.joinRequests)) {
+      finalRoom.joinRequests = serverRoom.joinRequests;
+      serverRoom.joinRequests.forEach(function (jr) { if (jr && jr.id) restoredIds[String(jr.id)] = true; });
+    }
+    if (Array.isArray(serverRoom.members)) {
+      serverRoom.members.forEach(function (sm) { if (sm && sm.id) restoredIds[String(sm.id)] = true; });
+    }
+
+    // Lịch trực do web tự tính lại (sang ngày mới, đổi ngày bận, xoay vòng) nên ai trong phòng cũng được lưu.
+    // Chỉ chặn trường hợp gửi lên lịch rỗng để xóa lịch của cả phòng.
+    if (Array.isArray(serverRoom.schedule) && !(Array.isArray(finalRoom.schedule) && finalRoom.schedule.length)) {
+      finalRoom.schedule = serverRoom.schedule;
+    }
+
+    if (Array.isArray(serverRoom.quickNotes)) {
+      const fNotes = Array.isArray(finalRoom.quickNotes) ? finalRoom.quickNotes : [];
+      const fNoteById = {};
+      fNotes.forEach(function (n) { if (n && n.id) fNoteById[String(n.id)] = n; });
+      const sNoteIds = {};
+      const safeNotes = [];
+      serverRoom.quickNotes.forEach(function (sn) {
+        if (!sn || !sn.id) return;
+        const nid = String(sn.id);
+        sNoteIds[nid] = true;
+        const isOwn = actorMemberId && String(sn.buyerId || '') === actorMemberId;
+        if (fNoteById[nid]) {
+          safeNotes.push(isOwn ? fNoteById[nid] : sn);
+        } else if (!isOwn) {
+          safeNotes.push(sn);
+          restoredIds[nid] = true;
+        }
+      });
+      fNotes.forEach(function (fn) {
+        if (fn && fn.id && !sNoteIds[String(fn.id)]) safeNotes.push(fn);
+      });
+      finalRoom.quickNotes = safeNotes;
+    }
+
+    if (Array.isArray(serverRoom.trips)) {
+      // Thành viên thường chỉ xóa được chuyến đi / khoản chi do mình tạo; người tạo chuyến xóa được mọi khoản trong chuyến.
+      // Chỉ xóa khi người dùng thật sự bấm Xóa (mã nằm trong danh sách đã xóa). Gửi thiếu dữ liệu thì khôi phục.
+      const isMine = function (x) {
+        const by = String((x && x.createdBy) || '');
+        return !!by && (by === actorMemberId || by === aId);
+      };
+      const askedDelete = {};
+      (Array.isArray(finalRoom._tombstones) ? finalRoom._tombstones : []).forEach(function (id) { askedDelete[String(id)] = true; });
+      const fTrips = Array.isArray(finalRoom.trips) ? finalRoom.trips : [];
+      const fTripById = {};
+      fTrips.forEach(function (t) { if (t && t.id) fTripById[String(t.id)] = t; });
+      const sTripIds = {};
+      const safeTrips = [];
+      serverRoom.trips.forEach(function (st) {
+        if (!st || !st.id) return;
+        const tid = String(st.id);
+        sTripIds[tid] = true;
+        const ownTrip = isMine(st);
+        if (!fTripById[tid] && askedDelete[tid] && ownTrip) return;
+        restoredIds[tid] = true;
+        const ft = fTripById[tid] || st;
+        const sTExps = Array.isArray(st.expenses) ? st.expenses : [];
+        const fTExps = Array.isArray(ft.expenses) ? ft.expenses : [];
+        const fTExpById = {};
+        fTExps.forEach(function (x) { if (x && x.id) fTExpById[String(x.id)] = x; });
+        const sTExpIds = {};
+        const safeTExps = [];
+        sTExps.forEach(function (sx) {
+          if (!sx || !sx.id) return;
+          sTExpIds[String(sx.id)] = true;
+          const canEditExp = ownTrip || isMine(sx);
+          if (!fTExpById[String(sx.id)] && askedDelete[String(sx.id)] && canEditExp) return;
+          restoredIds[String(sx.id)] = true;
+          safeTExps.push((canEditExp && fTExpById[String(sx.id)]) || sx);
+        });
+        fTExps.forEach(function (fx) {
+          if (fx && fx.id && !sTExpIds[String(fx.id)]) safeTExps.push(fx);
+        });
+        // Dòng "đã trả": chỉ người ghi dòng đó hoặc người tạo chuyến được hoàn tác. Gửi thiếu thì khôi phục.
+        const fPays = (Array.isArray(ft.payments) ? ft.payments : []).filter(function (p) { return p && p.id; });
+        const fPayIds = {};
+        fPays.forEach(function (p) { fPayIds[String(p.id)] = true; });
+        const sPayIds = {};
+        const safePays = (Array.isArray(st.payments) ? st.payments : []).filter(function (sp) {
+          if (!sp || !sp.id) return !!sp;
+          const pid = String(sp.id);
+          sPayIds[pid] = true;
+          if (!fPayIds[pid] && askedDelete[pid] && (ownTrip || isMine(sp))) return false;
+          restoredIds[pid] = true;
+          return true;
+        });
+        fPays.forEach(function (p) { if (!sPayIds[String(p.id)]) safePays.push(p); });
+        const safeTrip = Object.assign({}, st, ft, { expenses: safeTExps, payments: safePays },
+          ownTrip ? {} : { name: st.name, people: st.people, createdAt: st.createdAt });
+        // settledIds là dạng lưu "đã trả" của bản rất cũ, chỉ được bỏ khi đã chuyển sang payments
+        const oldPaid = Array.isArray(st.settledIds) ? st.settledIds : [];
+        if (oldPaid.length || safeTrip.settledIds) {
+          safeTrip.settledIds = safePays.some(function (p) { return String(p.id || '').indexOf('tp_mig_') === 0; }) ? [] : oldPaid;
+        }
+        safeTrips.push(safeTrip);
+      });
+      fTrips.forEach(function (ft) {
+        if (ft && ft.id && !sTripIds[String(ft.id)]) safeTrips.push(ft);
+      });
+      finalRoom.trips = safeTrips;
+    }
+
+    if (Array.isArray(serverRoom.roomChatMessages)) {
+      const fMsgs = Array.isArray(finalRoom.roomChatMessages) ? finalRoom.roomChatMessages : [];
+      const sMsgIds = {};
+      const safeMsgs = [];
+      serverRoom.roomChatMessages.forEach(function (sm) {
+        if (sm && sm.id) {
+          sMsgIds[String(sm.id)] = true;
+          restoredIds[String(sm.id)] = true;
+          safeMsgs.push(sm);
+        }
+      });
+      fMsgs.forEach(function (fm) {
+        if (fm && fm.id && !sMsgIds[String(fm.id)]) safeMsgs.push(fm);
+      });
+      finalRoom.roomChatMessages = safeMsgs.slice(-120);
+    }
+
+    if (Array.isArray(finalRoom._tombstones) && Object.keys(restoredIds).length) {
+      finalRoom._tombstones = finalRoom._tombstones.filter(function (tid) { return !restoredIds[String(tid)]; });
+    }
+  }
+  stampTripCreators_(serverRoom, finalRoom, actor);
+  return finalRoom;
+}
+
+function filterRoomForViewer_(room, actor) {
+  if (!room || typeof room !== 'object') return room;
+  const isOwner = actor ? isActorRoomOwner_(room, actor) : false;
+  const isAdmin = actor ? isActorServerAdmin_(actor) : false;
+  if (isOwner || isAdmin) return room;
+  const copy = Object.assign({}, room);
+  delete copy.feedbackAdmin;
+  copy.feedbacks = [];
+  return copy;
+}
+
+function sanitizeQrImage_(val) {
+  const s = typeof val === 'string' ? val.trim() : '';
+  return (s.indexOf('data:image/') === 0 && s.length <= 220000) ? s : '';
+}
+
+function mergeTripItems_(serverTrip, incomingTrip, deletedMap) {
+  const sT = serverTrip || {};
+  const iT = incomingTrip || {};
+  const mergedPeople = [];
+  const seenPeople = {};
+  (Array.isArray(sT.people) ? sT.people : []).concat(Array.isArray(iT.people) ? iT.people : []).forEach(function (p) {
+    const clean = String(p || '').trim();
+    if (clean && !seenPeople[clean]) {
+      seenPeople[clean] = true;
+      mergedPeople.push(clean);
+    }
+  });
+  const mergedExpenses = mergeArrayById_(sT.expenses, iT.expenses, deletedMap);
+  const sPayIds = {};
+  (Array.isArray(sT.payments) ? sT.payments : []).forEach(function (p) { if (p && p.id) sPayIds[String(p.id)] = true; });
+  const iPayIds = {};
+  (Array.isArray(iT.payments) ? iT.payments : []).forEach(function (p) { if (p && p.id) iPayIds[String(p.id)] = true; });
+  const rawMergedPayments = mergeArrayById_(sT.payments, iT.payments, deletedMap);
+  // Chống tính 2 lần khi 2 người bấm "Đánh dấu trả" cùng lúc (kể cả khi lệch ngày qua nửa đêm do đồng hồ máy sai!)
+  const seenPaymentSig = {};
+  const serverOnlyAmountSig = {};
+  const mergedPayments = [];
+  rawMergedPayments.forEach(function (pmt) {
+    if (!pmt || typeof pmt !== 'object') return;
+    const pid = String(pmt.id || '');
+    const baseSig = [
+      String(pmt.from || '').trim().toLowerCase(),
+      String(pmt.to || '').trim().toLowerCase(),
+      Math.round(Number(pmt.amount || 0)),
+      Number(pmt.seq || 0)
+    ].join('|');
+    const dateSig = baseSig + '|' + String(pmt.date || '').trim();
+    if (seenPaymentSig[dateSig]) return;
+    const onlyOnServer = pid && sPayIds[pid] && !iPayIds[pid];
+    const onlyOnIncoming = pid && iPayIds[pid] && !sPayIds[pid];
+    if (onlyOnIncoming && serverOnlyAmountSig[baseSig]) return;
+    seenPaymentSig[dateSig] = true;
+    if (onlyOnServer) serverOnlyAmountSig[baseSig] = true;
+    mergedPayments.push(pmt);
+  });
+  return Object.assign({}, sT, iT, {
+    people: mergedPeople,
+    expenses: mergedExpenses,
+    payments: mergedPayments
+  });
+}
+
+function sanitizeFeedbackItem_(fb) {
+  if (!fb || typeof fb !== 'object') return fb;
+  const copy = Object.assign({}, fb);
+  const auth = String(copy.author || '').trim();
+  const isAnon = !!copy.anonymous || !auth || /^(ẩn danh|an danh|anonymous)$/i.test(auth);
+  if (isAnon) {
+    copy.anonymous = true;
+    copy.author = 'Ẩn danh';
+    copy.senderPhone = '';
+    delete copy.authorPhone;
+  }
+  return copy;
+}
+
+function mergeRoomStates_(serverRoom, incomingRoom, deletedIds, opts) {
+  const staleClient = !!(opts && opts.staleClient);
+  const dirty = (opts && opts.dirty && typeof opts.dirty === 'object') ? opts.dirty : null;
+  const hasDirty = function (list, key) {
+    return !!(dirty && Array.isArray(dirty[list]) && dirty[list].indexOf(String(key)) !== -1);
+  };
   const deletedMap = {};
-  (Array.isArray(deletedIds) ? deletedIds : []).forEach(function (id) {
+  const existingTombs = Array.isArray(serverRoom && serverRoom._tombstones) ? serverRoom._tombstones : [];
+  const incomingTombs = Array.isArray(incomingRoom && incomingRoom._tombstones) ? incomingRoom._tombstones : [];
+  existingTombs.concat(incomingTombs, Array.isArray(deletedIds) ? deletedIds : []).forEach(function (id) {
     if (id) deletedMap[String(id)] = true;
   });
 
-  const merged = Object.assign({}, serverRoom, incomingRoom);
-  merged.members = mergeArrayById_(serverRoom.members, incomingRoom.members, deletedMap, function (sM, iM) {
-    return Object.assign({}, sM, iM, { qrImage: '' });
-  });
-  merged.expenses = mergeArrayById_(serverRoom.expenses, incomingRoom.expenses, deletedMap, mergeExpenseItems_);
-  merged.quickNotes = mergeArrayById_(serverRoom.quickNotes, incomingRoom.quickNotes, deletedMap);
-  merged.trips = mergeArrayById_(serverRoom.trips, incomingRoom.trips, deletedMap);
-  merged.tasks = mergeArrayById_(serverRoom.tasks, incomingRoom.tasks, deletedMap);
-  merged.roomChatMessages = mergeArrayById_(serverRoom.roomChatMessages, incomingRoom.roomChatMessages, deletedMap).slice(-120);
-  merged.history = mergeArrayById_(serverRoom.history, incomingRoom.history, deletedMap).slice(0, 60);
-  merged.feedbacks = mergeArrayById_(serverRoom.feedbacks, incomingRoom.feedbacks, deletedMap).slice(0, 80);
+  const sMeta = (serverRoom && serverRoom._meta && typeof serverRoom._meta === 'object') ? serverRoom._meta : {};
+  const iMeta = (incomingRoom && incomingRoom._meta && typeof incomingRoom._meta === 'object') ? incomingRoom._meta : {};
+  const mergedMeta = Object.assign({}, sMeta);
+  const serverNow = Date.now();
 
-  if (Array.isArray(incomingRoom.schedule) && incomingRoom.schedule.length) {
-    // Gộp trạng thái đã hoàn thành (done) theo từng ngày trực nhật để không mất tích xanh của người khác
-    const sByDate = {};
-    (Array.isArray(serverRoom.schedule) ? serverRoom.schedule : []).forEach(function (s) {
-      if (s && s.date) sByDate[s.date] = s;
-    });
-    merged.schedule = incomingRoom.schedule.map(function (s) {
-      const old = s && s.date ? sByDate[s.date] : null;
-      if (old && old.done && !s.done && old.memberId === s.memberId) {
-        return Object.assign({}, s, { done: true });
+  const merged = staleClient
+    ? Object.assign({}, incomingRoom, serverRoom)
+    : Object.assign({}, serverRoom, incomingRoom);
+
+  const trackedScalars = ['roomName', 'ownerMemberId', 'deputyMemberId', 'monthlyBudget', 'paymentDueDay', 'requireJoinApproval', 'choreRrCursor', 'aiOptimized', 'chatClearedAt'];
+  trackedScalars.forEach(function (field) {
+    const tsKey = field + 'At';
+    const sTs = Number(sMeta[tsKey] || 0);
+    const iTs = Number(iMeta[tsKey] || 0);
+    if (dirty) {
+      if (hasDirty('fields', field) && incomingRoom[field] !== undefined) {
+        merged[field] = incomingRoom[field];
+        mergedMeta[tsKey] = Math.max(serverNow, sTs + 1);
+      } else if (staleClient && serverRoom[field] !== undefined) {
+        merged[field] = serverRoom[field];
       }
-      return s;
-    });
-  } else if (Array.isArray(serverRoom.schedule)) {
-    merged.schedule = serverRoom.schedule;
+    } else {
+      if (iTs > sTs && incomingRoom[field] !== undefined) {
+        merged[field] = incomingRoom[field];
+        mergedMeta[tsKey] = iTs;
+      } else if (sTs > iTs && serverRoom[field] !== undefined) {
+        merged[field] = serverRoom[field];
+      }
+    }
+  });
+  if ((dirty ? hasDirty('fields', 'ownerMemberId') : (Number(iMeta.ownerMemberIdAt || 0) > Number(sMeta.ownerMemberIdAt || 0))) && incomingRoom.feedbackAdmin) {
+    merged.feedbackAdmin = incomingRoom.feedbackAdmin;
   }
+  merged._meta = mergedMeta;
 
+  merged.members = mergeArrayById_(serverRoom.members, incomingRoom.members, deletedMap, function (sM, iM) {
+    const mid = String((sM && sM.id) || (iM && iM.id) || '');
+    const sQr = sanitizeQrImage_(sM && sM.qrImage);
+    const iQr = sanitizeQrImage_(iM && iM.qrImage);
+    const qrDirty = hasDirty('memberQrs', mid);
+    const nextQr = dirty
+      ? (qrDirty ? iQr : (sQr || iQr))
+      : (staleClient ? (sQr || iQr) : (iQr || sQr));
+
+    const base = staleClient
+      ? Object.assign({}, iM, sM, { qrImage: nextQr })
+      : Object.assign({}, sM, iM, { qrImage: nextQr });
+
+    if (hasDirty('memberNames', mid) && iM) {
+      if (iM.name) base.name = iM.name;
+      if (iM.phone !== undefined) base.phone = iM.phone;
+      if (iM.email !== undefined) base.email = iM.email;
+      if (iM.userId) base.userId = iM.userId;
+    }
+
+    if (dirty) {
+      if (hasDirty('memberBusy', mid) && Array.isArray(iM && iM.busyDays)) {
+        base.busyDays = iM.busyDays;
+        base.busyDaysUpdatedAt = Math.max(serverNow, Number((sM && sM.busyDaysUpdatedAt) || 0) + 1);
+      } else if (staleClient && Array.isArray(sM && sM.busyDays)) {
+        base.busyDays = sM.busyDays;
+      }
+    } else {
+      const sBusyTs = Number((sM && sM.busyDaysUpdatedAt) || 0);
+      const iBusyTs = Number((iM && iM.busyDaysUpdatedAt) || 0);
+      if (iBusyTs > sBusyTs && Array.isArray(iM && iM.busyDays)) {
+        base.busyDays = iM.busyDays;
+        base.busyDaysUpdatedAt = iBusyTs;
+      } else if (sBusyTs > iBusyTs && Array.isArray(sM && sM.busyDays)) {
+        base.busyDays = sM.busyDays;
+        base.busyDaysUpdatedAt = sBusyTs;
+      }
+    }
+    return base;
+  });
+
+  merged.expenses = mergeArrayById_(serverRoom.expenses, incomingRoom.expenses, deletedMap, function (sE, iE) {
+    return mergeExpenseItems_(sE, iE, dirty, staleClient);
+  });
+  merged.quickNotes = mergeNewestFirst_(serverRoom.quickNotes, incomingRoom.quickNotes, deletedMap);
+  merged.trips = mergeArrayById_(serverRoom.trips, incomingRoom.trips, deletedMap, function (sT, iT) {
+    return mergeTripItems_(sT, iT, deletedMap);
+  });
+  merged.tasks = mergeArrayById_(serverRoom.tasks, incomingRoom.tasks, deletedMap, function (sT, iT) {
+    const tid = String((sT && sT.id) || (iT && iT.id) || '');
+    if (dirty) {
+      if (hasDirty('taskIds', tid)) return iT;
+      if (staleClient) return sT;
+      return iT;
+    }
+    return staleClient ? sT : iT;
+  });
+  delete merged.theme;
+  const srvClear = Number(serverRoom.chatClearedAt || 0);
+  const incClearRaw = Number(incomingRoom.chatClearedAt || 0);
+  // Không cho mốc xóa chat vượt quá giờ hiện tại của máy chủ (tránh đồng hồ điện thoại chạy nhanh hoặc giả mạo tương lai xa)
+  const incClearCapped = incClearRaw > 0 ? Math.min(incClearRaw, serverNow) : 0;
+  const chatClearedAt = Math.max(srvClear > 0 ? Math.min(srvClear, serverNow) : 0, incClearCapped);
+  if (chatClearedAt > 0) merged.chatClearedAt = chatClearedAt;
+  const sMsgIdMap = {};
+  (Array.isArray(serverRoom.roomChatMessages) ? serverRoom.roomChatMessages : []).forEach(function (m) {
+    if (m && m.id) sMsgIdMap[String(m.id)] = m;
+  });
+  merged.roomChatMessages = mergeArrayById_(serverRoom.roomChatMessages, incomingRoom.roomChatMessages, deletedMap).filter(function (msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (chatClearedAt > 0) {
+      const ts = Number(msg.serverTs || 0) || (msg.createdAt ? Date.parse(String(msg.createdAt)) : 0);
+      if (ts > 0 && !isNaN(ts) && ts < chatClearedAt) return false;
+    }
+    return true;
+  }).slice(-120).map(function (msg) {
+    if (!msg || typeof msg !== 'object') return msg;
+    const cleanMsg = Object.assign({}, msg);
+    delete cleanMsg.html;
+    if (!cleanMsg.serverTs) {
+      const existing = sMsgIdMap[String(cleanMsg.id || '')];
+      cleanMsg.serverTs = (existing && Number(existing.serverTs || 0)) || (cleanMsg.createdAt ? Date.parse(String(cleanMsg.createdAt)) : serverNow) || serverNow;
+    }
+    return cleanMsg;
+  });
+  merged.history = mergeNewestFirst_(serverRoom.history, incomingRoom.history, deletedMap).slice(0, 60);
+  merged.feedbacks = mergeNewestFirst_(serverRoom.feedbacks, incomingRoom.feedbacks, deletedMap).slice(0, 80).map(sanitizeFeedbackItem_);
+  merged.joinRequests = mergeNewestFirst_(serverRoom.joinRequests, incomingRoom.joinRequests, deletedMap).slice(0, 50);
+
+  const sSched = Array.isArray(serverRoom.schedule) ? serverRoom.schedule : [];
+  const iSched = Array.isArray(incomingRoom.schedule) ? incomingRoom.schedule : [];
+  const schedKey = function (s) {
+    return (s && s.date ? s.date : '') + '|' + (s && (s.taskId || s.taskName || s.id) ? (s.taskId || s.taskName || s.id) : '');
+  };
+  const useIncomingBase = dirty
+    ? (!!dirty.scheduleGen || (!staleClient && iSched.length > 0))
+    : (Number(iMeta.scheduleGenAt || 0) > Number(sMeta.scheduleGenAt || 0) || (!staleClient && iSched.length > 0));
+  const primarySched = useIncomingBase ? (iSched.length ? iSched : sSched) : (sSched.length ? sSched : iSched);
+  const secondarySched = useIncomingBase ? sSched : iSched;
+  const secByKey = {};
+  secondarySched.forEach(function (s) { if (s && s.date) secByKey[schedKey(s)] = s; });
+  const incByKey = {};
+  iSched.forEach(function (s) { if (s && s.date) incByKey[schedKey(s)] = s; });
+  const srvByKey = {};
+  sSched.forEach(function (s) { if (s && s.date) srvByKey[schedKey(s)] = s; });
+
+  merged.schedule = primarySched.map(function (p) {
+    if (!p || !p.date) return p;
+    const k = schedKey(p);
+    if (dirty) {
+      if (hasDirty('scheduleKeys', k) && incByKey[k]) {
+        return Object.assign({}, p, { done: !!incByKey[k].done, updatedAt: Math.max(serverNow, Number(p.updatedAt || 0) + 1) });
+      }
+      if (srvByKey[k] && staleClient) {
+        return Object.assign({}, p, { done: !!srvByKey[k].done, updatedAt: Number(srvByKey[k].updatedAt || p.updatedAt || 0) });
+      }
+      return p;
+    }
+    const q = secByKey[k] || null;
+    if (!q) return p;
+    const pTs = Number(p.updatedAt || 0);
+    const qTs = Number(q.updatedAt || 0);
+    if (qTs > pTs) {
+      return Object.assign({}, p, { done: !!q.done, updatedAt: qTs });
+    }
+    if (pTs > qTs) {
+      return p;
+    }
+    if (q.done && !p.done && q.memberId === p.memberId) {
+      return Object.assign({}, p, { done: true });
+    }
+    return p;
+  });
+
+  // Giữ dấu "Đã nhắc" từ cả hai phía, miễn là việc đó vẫn của cùng một người
+  merged.schedule = (merged.schedule || []).map(function (p) {
+    if (!p || !p.date || p.reminded) return p;
+    const k = schedKey(p);
+    const wasReminded = [srvByKey[k], incByKey[k]].some(function (s) {
+      return !!(s && s.reminded && s.memberId === p.memberId);
+    });
+    return wasReminded ? Object.assign({}, p, { reminded: true }) : p;
+  });
+  merged._tombstones = Object.keys(deletedMap).slice(-120);
   return merged;
 }
 
-function sanitizeRoomForSheet_(roomObj) {
+function sanitizeRoomForSheet_(roomObj, keepQrImages) {
   const copy = Object.assign({}, roomObj || {});
   if (Array.isArray(copy.members)) {
     copy.members = copy.members.map(function (m) {
@@ -1075,12 +2415,20 @@ function sanitizeRoomForSheet_(roomObj) {
         phone: String(m.phone || '').trim(),
         email: String(m.email || '').trim(),
         busyDays: Array.isArray(m.busyDays) ? m.busyDays : [],
-        qrImage: ''
+        busyDaysUpdatedAt: Number(m.busyDaysUpdatedAt || 0),
+        qrImage: keepQrImages ? sanitizeQrImage_(m.qrImage) : ''
       };
     });
   }
-  if (copy.theme && typeof copy.theme === 'object') {
-    copy.theme = Object.assign({}, copy.theme, { customBgImage: '' });
+  // Giao diện Sáng/Tối là cài đặt riêng từng máy — không đồng bộ lên server
+  delete copy.theme;
+  if (Array.isArray(copy.roomChatMessages)) {
+    copy.roomChatMessages = copy.roomChatMessages.map(function (msg) {
+      if (!msg || typeof msg !== 'object') return msg;
+      const cleanMsg = Object.assign({}, msg);
+      delete cleanMsg.html; // Chặn XSS qua tin nhắn bot giả
+      return cleanMsg;
+    });
   }
   if (Array.isArray(copy.expenses)) {
     copy.expenses = copy.expenses.map(function (e) {
@@ -1090,8 +2438,10 @@ function sanitizeRoomForSheet_(roomObj) {
         Object.keys(e.paymentProofs).forEach(function (k) {
           const p = e.paymentProofs[k];
           if (!p || typeof p !== 'object') return;
+          const keepFull = !!keepQrImages;
           cleanProofs[k] = Object.assign({}, p, {
-            image: (typeof p.image === 'string' && p.image.length > 2000) ? '' : (p.image || '')
+            image: (!keepFull && typeof p.image === 'string' && p.image.length > 2000) ? '' : (p.image || ''),
+            proofImage: (!keepFull && typeof p.proofImage === 'string' && p.proofImage.length > 2000) ? '' : (p.proofImage || '')
           });
         });
       }
@@ -1137,11 +2487,15 @@ function getSupabaseConfig_() {
 }
 
 function supabaseRequest_(cfg, method, pathAndQuery, bodyObj, extraHeaders) {
-  const headers = Object.assign({
+  const baseHeaders = {
     'apikey': cfg.key,
-    'Authorization': 'Bearer ' + cfg.key,
     'Content-Type': 'application/json'
-  }, extraHeaders || {});
+  };
+  // Chỉ gửi Authorization: Bearer với key JWT cũ (eyJ...); key mới sb_secret_... CHỈ gửi qua header apikey theo chuẩn Supabase
+  if (cfg.key.indexOf('eyJ') === 0) {
+    baseHeaders['Authorization'] = 'Bearer ' + cfg.key;
+  }
+  const headers = Object.assign(baseHeaders, extraHeaders || {});
   const opts = {
     method: String(method || 'get').toLowerCase(),
     headers: headers,
@@ -1160,7 +2514,8 @@ function supabaseRequest_(cfg, method, pathAndQuery, bodyObj, extraHeaders) {
   return { ok: status >= 200 && status < 300, status: status, data: parsed, raw: raw };
 }
 
-function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updatedBy, deletedIds, hasFullState) {
+function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updatedBy, deletedIds, hasFullState, actor, forceReplace, isInternalSave, dirty) {
+  const rawChat = incomingRoom.roomChatMessages; // giữ bản gốc: lần thử thứ hai phải kiểm tra lại từ đầu
   for (let attempt = 0; attempt < 2; attempt++) {
     const getRes = supabaseRequest_(
       cfg,
@@ -1174,7 +2529,7 @@ function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updat
 
     if (!rows.length) {
       incomingRoom.version = 1;
-      const cleanNew = sanitizeRoomForSheet_(incomingRoom);
+      const cleanNew = sanitizeRoomForSheet_(incomingRoom, true);
       const ins = supabaseRequest_(cfg, 'post', 'rm_rooms', {
         room_code: roomCode,
         room_name: cleanNew.roomName || 'Phòng của tôi',
@@ -1202,16 +2557,59 @@ function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updat
           members: Array.isArray(row.members) ? row.members : []
         };
 
-    let finalRoom = incomingRoom;
-    let merged = false;
-    if ((baseVersion > 0 && baseVersion < serverVersion) || !hasFullState || attempt > 0) {
-      finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds);
-      merged = (baseVersion > 0 && baseVersion < serverVersion) || attempt > 0;
+    // Chặn người ngoài hoặc thành viên đã bị xóa ghi đè dữ liệu phòng
+    if (!isInternalSave && actor && !isActorMemberOfRoom_(serverRoom, actor)) {
+      return { ok: false, code: 'not_member', error: 'Bạn không còn là thành viên của phòng ' + roomCode + ' nên không thể lưu dữ liệu.' };
     }
 
+    let chatRelabeled = false;
+    if (!isInternalSave && actor && Array.isArray(rawChat)) {
+      incomingRoom = Object.assign({}, incomingRoom, { roomChatMessages: verifyIncomingChat_(serverRoom, rawChat, actor) });
+      chatRelabeled = hasStaleChatLabel_(rawChat, incomingRoom.roomChatMessages);
+    }
+    let finalRoom = incomingRoom;
+    let merged = false;
+    const isOwnerActor = actor ? isActorRoomOwner_(serverRoom, actor) : false;
+    if (Array.isArray(incomingRoom.feedbacks)) {
+      incomingRoom.feedbacks = incomingRoom.feedbacks.map(sanitizeFeedbackItem_);
+    }
+    const isStale = baseVersion < serverVersion;
+    if (forceReplace && isOwnerActor) {
+      finalRoom = Object.assign({}, incomingRoom, { _tombstones: [] });
+      merged = false;
+    } else if (isStale || !hasFullState || attempt > 0) {
+      finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds, { staleClient: isStale, dirty: dirty });
+      merged = isStale || attempt > 0;
+    } else if (Array.isArray(deletedIds) && deletedIds.length) {
+      const mergedTombs = Array.from(new Set((Array.isArray(serverRoom._tombstones) ? serverRoom._tombstones : []).concat(deletedIds))).slice(-120);
+      finalRoom = Object.assign({}, incomingRoom, { _tombstones: mergedTombs });
+    } else if (Array.isArray(serverRoom._tombstones) && serverRoom._tombstones.length) {
+      finalRoom = Object.assign({}, incomingRoom, { _tombstones: serverRoom._tombstones.slice(-120) });
+    }
+
+    // Bảo toàn ảnh QR của thành viên đã có trên Supabase nếu client gửi lên chưa có bản QR mới
+    if (serverRoom && Array.isArray(serverRoom.members) && Array.isArray(finalRoom.members)) {
+      const serverQrById = {};
+      serverRoom.members.forEach(function (sm) {
+        const q = sanitizeQrImage_(sm && sm.qrImage);
+        if (sm && sm.id && q) serverQrById[sm.id] = q;
+      });
+      finalRoom.members = finalRoom.members.map(function (m) {
+        if (!m || typeof m !== 'object') return m;
+        const ownQr = sanitizeQrImage_(m.qrImage);
+        if (!ownQr && m.id && serverQrById[m.id]) {
+          return Object.assign({}, m, { qrImage: serverQrById[m.id] });
+        }
+        return m;
+      });
+    }
+
+    if (!isInternalSave && actor) finalRoom = enforceRoomWritePermissions_(serverRoom, finalRoom, actor);
+    sanitizeExpenseKeys_(finalRoom);
+    normalizeRoomChatTimes_(finalRoom);
     const nextVersion = serverVersion + 1;
     finalRoom.version = nextVersion;
-    const cleanFinal = sanitizeRoomForSheet_(finalRoom);
+    const cleanFinal = sanitizeRoomForSheet_(finalRoom, true);
 
     // Optimistic locking: chỉ cập nhật nếu version trên Supabase vẫn bằng serverVersion
     const patch = supabaseRequest_(
@@ -1233,8 +2631,9 @@ function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updat
     }
     const updatedRows = Array.isArray(patch.data) ? patch.data : [];
     if (updatedRows.length > 0) {
-      const resp = { ok: true, storage: 'supabase', roomCode: roomCode, updated: true, version: nextVersion, merged: merged };
-      if (merged) resp.room = cleanFinal;
+      const resp = { ok: true, storage: 'supabase', roomCode: roomCode, updated: true, version: nextVersion, merged: merged, serverTime: Date.now() };
+      if (chatRelabeled) resp.chatRelabeled = true;
+      if (merged || chatRelabeled) resp.room = isInternalSave ? cleanFinal : filterRoomForViewer_(cleanFinal, actor);
       return resp;
     }
     // Nếu updatedRows rỗng -> vừa có người khác lưu trong cùng 1 mili-giây -> lặp lần 2 để tự động gộp
@@ -1242,24 +2641,22 @@ function handleSaveRoomSupabase_(cfg, roomCode, incomingRoom, baseVersion, updat
   return { ok: false, error: 'Phòng đang có quá nhiều thao tác đồng thời, vui lòng thử lại sau 1 giây.' };
 }
 
-function handleGetRoomSupabase_(cfg, roomCode, sinceVersion) {
+function handleGetRoomSupabase_(cfg, roomCode, sinceVersion, data) {
   const res = supabaseRequest_(
     cfg,
     'get',
     'rm_rooms?select=room_code,room_name,payment_due_day,version,members,room_state&room_code=eq.' + encodeURIComponent(roomCode) + '&limit=1'
   );
   if (!res.ok) {
-    return { ok: false, error: 'Lỗi tải phòng từ Supabase (HTTP ' + res.status + ').' };
+    const sbMsg = (res.data && (res.data.message || res.data.error || res.data.hint)) || String(res.raw || '').slice(0, 180);
+    return { ok: false, error: 'Lỗi tải phòng từ Supabase (HTTP ' + res.status + (sbMsg ? ': ' + sbMsg : '') + ').' };
   }
   const rows = Array.isArray(res.data) ? res.data : [];
   if (!rows.length) {
-    return { ok: false, error: 'Không tìm thấy mã phòng ' + roomCode + ' trên Supabase.' };
+    return { ok: false, code: 'room_not_found', error: 'Không tìm thấy mã phòng ' + roomCode + ' trên Supabase.' };
   }
   const row = rows[0];
   const serverVersion = Number(row.version || 1);
-  if (sinceVersion > 0 && sinceVersion >= serverVersion) {
-    return { ok: true, storage: 'supabase', unchanged: true, version: serverVersion, roomCode: roomCode };
-  }
   const fullRoom = (row.room_state && typeof row.room_state === 'object' && Object.keys(row.room_state).length)
     ? Object.assign({}, row.room_state, { roomCode: roomCode, version: serverVersion })
     : {
@@ -1269,14 +2666,72 @@ function handleGetRoomSupabase_(cfg, roomCode, sinceVersion) {
         members: Array.isArray(row.members) ? row.members : [],
         version: serverVersion
       };
-  return { ok: true, storage: 'supabase', version: serverVersion, room: fullRoom };
+
+  const actor = verifySessionToken_(data && data.sessionToken);
+  if (data && data.previewOnly) {
+    const isMem = actor ? isActorMemberOfRoom_(fullRoom, actor) : false;
+    const reqs = Array.isArray(fullRoom.joinRequests) ? fullRoom.joinRequests : [];
+    const pendingReq = actor ? reqs.find(function (r) {
+      if (!r || r.status !== 'pending') return false;
+      const rPhone = normalizePhoneServer_(r.phone || '');
+      return (actor.uid && r.userId === actor.uid) || (actor.phone && rPhone === actor.phone);
+    }) : null;
+    return {
+      ok: true,
+      storage: 'supabase',
+      preview: true,
+      roomCode: roomCode,
+      roomName: fullRoom.roomName || 'Phòng của tôi',
+      requireJoinApproval: fullRoom.requireJoinApproval !== false,
+      memberCount: Array.isArray(fullRoom.members) ? fullRoom.members.length : 0,
+      isMember: isMem,
+      pendingStatus: pendingReq ? 'pending' : ''
+    };
+  }
+
+  if (!(data && data._internal)) {
+    if (!actor) {
+      return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để truy cập dữ liệu phòng.' };
+    }
+    if (!isActorMemberOfRoom_(fullRoom, actor)) {
+      return { ok: false, code: 'not_member', error: 'Bạn không phải thành viên của phòng ' + roomCode + ' hoặc đã được xóa khỏi phòng.' };
+    }
+  }
+
+  if (sinceVersion > 0 && sinceVersion >= serverVersion) {
+    return { ok: true, storage: 'supabase', unchanged: true, version: serverVersion, roomCode: roomCode, serverTime: Date.now() };
+  }
+  delete fullRoom.theme;
+  const safeRoom = (data && data._internal) ? fullRoom : filterRoomForViewer_(fullRoom, actor);
+  return { ok: true, storage: 'supabase', version: serverVersion, room: safeRoom, serverTime: Date.now() };
+}
+
+// Tra tài khoản theo Email. Trong ilike các ký tự % * _ là ký tự đại diện (khớp với chữ khác), nên phải so lại cho đúng từng chữ.
+function findSbUsersByEmail_(cfg, email, columns) {
+  const wanted = String(email || '').trim().toLowerCase();
+  if (!wanted || /[%*\\]/.test(wanted)) return { ok: true, status: 200, data: [] };
+  const res = supabaseRequest_(cfg, 'get', 'rm_users?select=' + columns + '&email=ilike.' + encodeURIComponent(wanted) + '&limit=50');
+  if (!res.ok || !Array.isArray(res.data)) return res;
+  return {
+    ok: true,
+    status: res.status,
+    data: res.data.filter(function (u) { return String((u && u.email) || '').trim().toLowerCase() === wanted; })
+  };
+}
+
+// Mã tài khoản do máy khách đề nghị chỉ được nhận khi đúng dạng web tự sinh và chưa ai dùng.
+// Nhận bừa thì người lạ đăng ký trùng mã của người khác là có luôn quyền của người đó.
+function pickNewUserId_(proposed, isTaken) {
+  const id = String(proposed || '').trim();
+  const isAdminId = isActorServerAdmin_({ uid: id });
+  if (/^u_\d{10,16}(_[A-Za-z0-9]{1,20}){0,3}$/.test(id) && !isAdminId && !isTaken(id)) return id;
+  return 'u_' + Date.now() + '_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
 }
 
 function handleRegisterUserSupabase_(cfg, data) {
   const phone = normalizePhoneServer_(data.phone);
   const email = String(data.email || '').trim().toLowerCase();
   const name = String(data.name || '').trim();
-  const userId = String(data.id || ('u_' + Date.now())).trim();
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
   const roomCode = data.roomCode ? normalizeRoomCode_(data.roomCode) : '';
@@ -1290,40 +2745,26 @@ function handleRegisterUserSupabase_(cfg, data) {
   const checkPhone = supabaseRequest_(
     cfg,
     'get',
-    'rm_users?select=id,name,phone,email,email_verified,room_code&phone=eq.' + encodeURIComponent(phone) + '&limit=1'
+    'rm_users?select=id&phone=eq.' + encodeURIComponent(phone) + '&limit=1'
   );
   if (checkPhone.ok && Array.isArray(checkPhone.data) && checkPhone.data.length) {
-    const u = checkPhone.data[0];
-    if (upsertIfMissing) {
-      return {
-        ok: true,
-        storage: 'supabase',
-        existed: true,
-        user: {
-          id: u.id,
-          name: u.name,
-          phone: u.phone,
-          email: u.email || '',
-          emailVerified: !!u.email_verified,
-          roomCode: u.room_code || ''
-        }
-      };
-    }
+    // Không trả thông tin tài khoản có sẵn: ai cũng gọi được lệnh này chỉ với một số điện thoại
+    if (upsertIfMissing) return { ok: true, storage: 'supabase', existed: true };
     return { ok: false, error: 'Số điện thoại này đã được đăng ký tài khoản trên hệ thống.' };
   }
 
   if (email) {
-    const checkEmail = supabaseRequest_(
-      cfg,
-      'get',
-      'rm_users?select=id&email=ilike.' + encodeURIComponent(email) + '&limit=1'
-    );
+    const checkEmail = findSbUsersByEmail_(cfg, email, 'id,email');
     if (checkEmail.ok && Array.isArray(checkEmail.data) && checkEmail.data.length) {
       if (upsertIfMissing) return { ok: true, storage: 'supabase', existed: true };
       return { ok: false, error: 'Email này đã được đăng ký cho tài khoản khác.' };
     }
   }
 
+  const userId = pickNewUserId_(data.id, function (id) {
+    const dup = supabaseRequest_(cfg, 'get', 'rm_users?select=id&id=eq.' + encodeURIComponent(id) + '&limit=1');
+    return !(dup.ok && Array.isArray(dup.data) && !dup.data.length);
+  });
   const ins = supabaseRequest_(cfg, 'post', 'rm_users', {
     id: userId,
     name: name,
@@ -1342,17 +2783,19 @@ function handleRegisterUserSupabase_(cfg, data) {
     return { ok: false, error: 'Lỗi lưu tài khoản lên Supabase (HTTP ' + ins.status + ').' };
   }
 
+  const newUserObj = {
+    id: userId,
+    name: name,
+    phone: phone,
+    email: email,
+    emailVerified: emailVerified,
+    roomCode: roomCode
+  };
   return {
     ok: true,
     storage: 'supabase',
-    user: {
-      id: userId,
-      name: name,
-      phone: phone,
-      email: email,
-      emailVerified: emailVerified,
-      roomCode: roomCode
-    }
+    sessionToken: issueSessionToken_(newUserObj),
+    user: newUserObj
   };
 }
 
@@ -1385,17 +2828,19 @@ function handleLoginUserSupabase_(cfg, data) {
     last_login_at: new Date().toISOString()
   });
 
+  const userObj = {
+    id: u.id,
+    name: u.name,
+    phone: u.phone,
+    email: u.email || '',
+    emailVerified: !!u.email_verified,
+    roomCode: String(u.room_code || '').trim().toUpperCase()
+  };
   return {
     ok: true,
     storage: 'supabase',
-    user: {
-      id: u.id,
-      name: u.name,
-      phone: u.phone,
-      email: u.email || '',
-      emailVerified: !!u.email_verified,
-      roomCode: String(u.room_code || '').trim().toUpperCase()
-    }
+    sessionToken: issueSessionToken_(userObj),
+    user: userObj
   };
 }
 
@@ -1417,11 +2862,9 @@ function handleFindUserForResetSupabase_(cfg, data) {
   const raw = String(data.identifier || '').trim();
   if (!raw) return { ok: false, error: 'Thiếu SĐT hoặc Email.' };
   const isEmail = raw.indexOf('@') !== -1;
-  const query = isEmail
-    ? ('email=ilike.' + encodeURIComponent(raw.toLowerCase()))
-    : ('phone=eq.' + encodeURIComponent(normalizePhoneServer_(raw)));
-
-  const res = supabaseRequest_(cfg, 'get', 'rm_users?select=id,name,phone,email&' + query + '&limit=1');
+  const res = isEmail
+    ? findSbUsersByEmail_(cfg, raw, 'id,name,phone,email')
+    : supabaseRequest_(cfg, 'get', 'rm_users?select=id,name,phone,email&phone=eq.' + encodeURIComponent(normalizePhoneServer_(raw)) + '&limit=1');
   if (!res.ok) return { ok: false, error: 'Lỗi tra cứu tài khoản trên Supabase.' };
   const rows = Array.isArray(res.data) ? res.data : [];
   if (!rows.length) return { ok: false, error: 'Không tìm thấy tài khoản trên hệ thống.' };
@@ -1429,7 +2872,7 @@ function handleFindUserForResetSupabase_(cfg, data) {
   return {
     ok: true,
     storage: 'supabase',
-    user: { id: u.id, name: u.name, phone: u.phone, email: u.email || '' }
+    user: { phone: u.phone, maskedName: maskName_(u.name), maskedEmail: maskEmail_(u.email || ''), hasEmail: !!String(u.email || '').trim() }
   };
 }
 
@@ -1437,14 +2880,31 @@ function handleResetUserPasswordSupabase_(cfg, data) {
   const phone = normalizePhoneServer_(data.phone);
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
+  const otpCode = String(data.otpCode || data.code || '').trim();
   if (!phone || !passwordHash || !passwordSalt) {
     return { ok: false, error: 'Thiếu dữ liệu đặt lại mật khẩu.' };
+  }
+  if (!/^\d{6}$/.test(otpCode)) {
+    return { ok: false, error: 'Bắt buộc phải có mã OTP 6 số gửi qua Gmail để đặt lại mật khẩu.' };
+  }
+  const uRes = supabaseRequest_(cfg, 'get', 'rm_users?select=id,phone,email&phone=eq.' + encodeURIComponent(phone) + '&limit=1');
+  if (!uRes.ok || !Array.isArray(uRes.data) || !uRes.data.length) {
+    return { ok: false, error: 'Không tìm thấy tài khoản trên hệ thống.' };
+  }
+  const userEmail = String(uRes.data[0].email || '').trim().toLowerCase();
+  if (!userEmail) {
+    return { ok: false, error: 'Tài khoản này chưa liên kết Gmail để xác thực OTP.' };
+  }
+  const otpCheck = handleVerifyEmailOtp_({ email: userEmail, code: otpCode });
+  if (!otpCheck.ok || !otpCheck.verified) {
+    return { ok: false, error: otpCheck.error || 'Mã OTP Gmail không hợp lệ hoặc đã hết hạn.' };
   }
   const res = supabaseRequest_(cfg, 'patch', 'rm_users?phone=eq.' + encodeURIComponent(phone), {
     password_hash: passwordHash,
     password_salt: passwordSalt
   });
   if (!res.ok) return { ok: false, error: 'Lỗi đặt lại mật khẩu trên Supabase.' };
+  revokeSessionsOfUser_(uRes.data[0].id);
   return { ok: true, storage: 'supabase' };
 }
 
@@ -1453,10 +2913,10 @@ function handleSaveRoom_(data) {
   if (!roomCode || roomCode === 'DEFAULT') {
     return { ok: false, error: 'Mã phòng không hợp lệ.' };
   }
-  const sheet = ensureRoomsSheetColumns_();
   const baseVersion = Number(data.baseVersion || 0);
   const updatedBy = String(data.updatedBy || '').trim();
   const deletedIds = Array.isArray(data.deletedIds) ? data.deletedIds : [];
+  const dirty = (data.dirty && typeof data.dirty === 'object') ? data.dirty : null;
 
   const incomingMembers = Array.isArray(data.members)
     ? data.members.map(function (m) {
@@ -1467,7 +2927,7 @@ function handleSaveRoom_(data) {
           phone: String(m.phone || '').trim(),
           email: String(m.email || '').trim(),
           busyDays: Array.isArray(m.busyDays) ? m.busyDays : [],
-          qrImage: ''
+          qrImage: sanitizeQrImage_(m.qrImage)
         };
       })
     : [];
@@ -1487,11 +2947,21 @@ function handleSaveRoom_(data) {
   if (!incomingRoom.paymentDueDay) incomingRoom.paymentDueDay = Number(data.paymentDueDay || 5);
   if (!Array.isArray(incomingRoom.members)) incomingRoom.members = incomingMembers;
 
+  const isInternalSave = !!(data && data._internalSave);
   const sb = getSupabaseConfig_();
   if (sb) {
-    return handleSaveRoomSupabase_(sb, roomCode, incomingRoom, baseVersion, updatedBy, deletedIds, !!(data.roomState && typeof data.roomState === 'object'));
+    const actor = isInternalSave ? null : verifySessionToken_(data.sessionToken);
+    if (!isInternalSave && !actor) {
+      return { ok: false, code: 'auth_required', error: 'Phiên đăng nhập đã hết hạn hoặc cần xác thực lại. Vui lòng đăng nhập lại.' };
+    }
+    return handleSaveRoomSupabase_(sb, roomCode, incomingRoom, baseVersion, updatedBy, deletedIds, !!(data.roomState && typeof data.roomState === 'object'), actor, !!(data && data.forceReplace), isInternalSave, dirty);
   }
 
+  const sheetActor = isInternalSave ? null : verifySessionToken_(data.sessionToken);
+  if (!isInternalSave && !sheetActor) {
+    return { ok: false, code: 'auth_required', error: 'Phiên đăng nhập đã hết hạn hoặc cần xác thực lại. Vui lòng đăng nhập lại.' };
+  }
+  const sheet = ensureRoomsSheetColumns_();
   const nowStr = Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm:ss');
   const values = sheet.getDataRange().getValues();
 
@@ -1505,19 +2975,43 @@ function handleSaveRoom_(data) {
         serverRoom = null;
       }
 
+      if (!isInternalSave && serverRoom && !isActorMemberOfRoom_(serverRoom, sheetActor)) {
+        return { ok: false, code: 'not_member', error: 'Bạn không còn là thành viên của phòng ' + roomCode + ' nên không thể lưu dữ liệu.' };
+      }
+      if (Array.isArray(incomingRoom.feedbacks)) {
+        incomingRoom.feedbacks = incomingRoom.feedbacks.map(sanitizeFeedbackItem_);
+      }
+      let chatRelabeled = false;
+      if (!isInternalSave && serverRoom && Array.isArray(incomingRoom.roomChatMessages)) {
+        const sentChat = incomingRoom.roomChatMessages;
+        incomingRoom.roomChatMessages = verifyIncomingChat_(serverRoom, sentChat, sheetActor);
+        chatRelabeled = hasStaleChatLabel_(sentChat, incomingRoom.roomChatMessages);
+      }
       let finalRoom = incomingRoom;
       let merged = false;
-      // Nếu thiết bị gửi lên có phiên bản cũ hơn Google Sheet -> tự động gộp dữ liệu thay vì ghi đè mất dữ liệu người khác!
-      if (serverRoom && baseVersion > 0 && baseVersion < serverVersion) {
-        finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds);
+      const isSheetOwner = serverRoom && sheetActor && isActorRoomOwner_(serverRoom, sheetActor);
+      const isSheetStale = serverRoom && (baseVersion < serverVersion);
+      if (data.forceReplace && isSheetOwner) {
+        finalRoom = Object.assign({}, incomingRoom, { _tombstones: [] });
+        merged = false;
+      } else if (isSheetStale) {
+        finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds, { staleClient: true, dirty: dirty });
         merged = true;
       } else if (serverRoom && !data.roomState) {
-        // Giữ nguyên các khoản chi/note/lịch trực đã có trên Sheet nếu gọi save_room dạng gọn (chỉ cập nhật thành viên)
-        finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds);
+        finalRoom = mergeRoomStates_(serverRoom, incomingRoom, deletedIds, { staleClient: false, dirty: dirty });
+      } else if (serverRoom) {
+        const existingTombs = Array.isArray(serverRoom._tombstones) ? serverRoom._tombstones : [];
+        if (deletedIds.length || existingTombs.length) {
+          const mergedTombs = Array.from(new Set(existingTombs.concat(deletedIds))).slice(-120);
+          finalRoom = Object.assign({}, incomingRoom, { _tombstones: mergedTombs });
+        }
       }
 
       const nextVersion = serverVersion + 1;
       finalRoom.version = nextVersion;
+      if (!isInternalSave && serverRoom && sheetActor) finalRoom = enforceRoomWritePermissions_(serverRoom, finalRoom, sheetActor);
+      sanitizeExpenseKeys_(finalRoom);
+      normalizeRoomChatTimes_(finalRoom);
       const cleanFinal = sanitizeRoomForSheet_(finalRoom);
       const roomJson = stringifyRoomSafely_(cleanFinal);
       const rowData = [
@@ -1531,8 +3025,9 @@ function handleSaveRoom_(data) {
         sanitizeSheetCell_(updatedBy)
       ];
       sheet.getRange(i + 1, 1, 1, rowData.length).setValues([rowData]);
-      const resp = { ok: true, roomCode: roomCode, updated: true, version: nextVersion, merged: merged };
-      if (merged) resp.room = cleanFinal;
+      const resp = { ok: true, roomCode: roomCode, updated: true, version: nextVersion, merged: merged, serverTime: Date.now() };
+      if (chatRelabeled) resp.chatRelabeled = true;
+      if (merged || chatRelabeled) resp.room = isInternalSave ? cleanFinal : filterRoomForViewer_(cleanFinal, sheetActor);
       return resp;
     }
   }
@@ -1562,7 +3057,7 @@ function handleGetRoom_(data) {
   const sinceVersion = Number(data.sinceVersion || 0);
   const sb = getSupabaseConfig_();
   if (sb) {
-    return handleGetRoomSupabase_(sb, roomCode, sinceVersion);
+    return handleGetRoomSupabase_(sb, roomCode, sinceVersion, data);
   }
   const sheet = ensureRoomsSheetColumns_();
   const values = sheet.getDataRange().getValues();
@@ -1583,7 +3078,22 @@ function handleGetRoom_(data) {
       if (fullRoom && typeof fullRoom === 'object') {
         fullRoom.roomCode = roomCode;
         fullRoom.version = serverVersion;
-        return { ok: true, version: serverVersion, room: fullRoom };
+        const sheetActor = verifySessionToken_(data && data.sessionToken);
+        if (data && data.previewOnly) {
+          const isMem = sheetActor ? isActorMemberOfRoom_(fullRoom, sheetActor) : false;
+          const reqs = Array.isArray(fullRoom.joinRequests) ? fullRoom.joinRequests : [];
+          const pendingReq = sheetActor ? reqs.find(function (r) {
+            if (!r || r.status !== 'pending') return false;
+            return (sheetActor.uid && r.userId === sheetActor.uid) || (sheetActor.phone && normalizePhoneServer_(r.phone || '') === sheetActor.phone);
+          }) : null;
+          return { ok: true, preview: true, roomCode: roomCode, roomName: fullRoom.roomName || 'Phòng của tôi', requireJoinApproval: fullRoom.requireJoinApproval !== false, memberCount: Array.isArray(fullRoom.members) ? fullRoom.members.length : 0, isMember: isMem, pendingStatus: pendingReq ? 'pending' : '' };
+        }
+        if (!(data && data._internal)) {
+          if (!sheetActor) return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để truy cập dữ liệu phòng.' };
+          if (!isActorMemberOfRoom_(fullRoom, sheetActor)) return { ok: false, code: 'not_member', error: 'Bạn không phải thành viên của phòng ' + roomCode + ' hoặc đã được xóa khỏi phòng.' };
+        }
+        const safeRoom = (data && data._internal) ? fullRoom : filterRoomForViewer_(fullRoom, sheetActor);
+        return { ok: true, version: serverVersion, room: safeRoom, serverTime: Date.now() };
       }
 
       let members = [];
@@ -1605,7 +3115,230 @@ function handleGetRoom_(data) {
       };
     }
   }
-  return { ok: false, error: 'Không tìm thấy mã phòng ' + roomCode + ' trên Google Sheet.' };
+  return { ok: false, code: 'room_not_found', error: 'Không tìm thấy mã phòng ' + roomCode + ' trên Google Sheet.' };
+}
+
+
+function isActorOwnerOrDeputy_(roomObj, actor) {
+  if (!roomObj || !Array.isArray(roomObj.members) || !roomObj.members.length || !actor) return false;
+  const aId = String(actor.userId || actor.id || '').trim();
+  const aPhone = normalizePhoneServer_(actor.phone || '');
+  if (!aId && !aPhone) return false;
+
+  const owner = (roomObj.ownerMemberId && roomObj.members.find(function (m) { return m.id === roomObj.ownerMemberId; }))
+    || roomObj.members[0];
+  const deputy = (roomObj.deputyMemberId && roomObj.deputyMemberId !== (owner && owner.id))
+    ? roomObj.members.find(function (m) { return m.id === roomObj.deputyMemberId; })
+    : null;
+
+  function matches(m) {
+    if (!m) return false;
+    if (aId && m.userId && String(m.userId).trim() === aId) return true;
+    const mPhone = normalizePhoneServer_(m.phone || '');
+    return !!(aPhone && mPhone && mPhone === aPhone);
+  }
+  return matches(owner) || matches(deputy);
+}
+
+function handleRequestJoinRoom_(data) {
+  const roomCode = normalizeRoomCode_(data.roomCode);
+  const user = (data && data.user && typeof data.user === 'object') ? data.user : null;
+  const tokenActor = verifySessionToken_(data && data.sessionToken);
+  if (!tokenActor) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại trước khi tham gia phòng.' };
+  }
+  if (!roomCode || roomCode === 'DEFAULT') {
+    return { ok: false, error: 'Thiếu mã phòng hợp lệ.' };
+  }
+
+  const getRes = handleGetRoom_({ roomCode: roomCode, sinceVersion: 0, _internal: true });
+  if (!getRes || !getRes.ok || !getRes.room) {
+    return { ok: false, error: (getRes && getRes.error) || ('Không tìm thấy mã phòng ' + roomCode + '.') };
+  }
+
+  const room = getRes.room;
+  const serverVersion = Number(getRes.version || room.version || 1);
+  // Luôn lấy danh tính từ sessionToken đã ký để chặn giả mạo SĐT thành viên khác
+  const uId = String(tokenActor.uid || '').trim();
+  const uPhone = normalizePhoneServer_(tokenActor.phone || '');
+  const uName = String((user && user.name) || 'Thành viên').trim();
+  const uEmail = String(tokenActor.email || (user && user.email) || '').trim().toLowerCase();
+
+  const members = Array.isArray(room.members) ? room.members : [];
+  const alreadyMember = members.some(function (m) {
+    return (uId && m.userId === uId) || (uPhone && normalizePhoneServer_(m.phone) === uPhone);
+  });
+  if (alreadyMember) {
+    return { ok: true, status: 'already_member', storage: getRes.storage || 'sheets', version: serverVersion, room: filterRoomForViewer_(room, tokenActor) };
+  }
+
+  const requireApproval = room.requireJoinApproval !== false;
+  if (!requireApproval) {
+    const newMember = {
+      id: 'm_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      userId: uId || uPhone,
+      name: uName,
+      phone: uPhone,
+      email: uEmail,
+      busyDays: [],
+      qrImage: ''
+    };
+    room.members = members.concat([newMember]);
+    if (!Array.isArray(room.history)) room.history = [];
+    room.history.unshift({
+      id: 'h_' + Date.now(),
+      time: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'HH:mm • dd/MM'),
+      text: uName + ' đã tham gia phòng qua mã mời ' + roomCode + '.'
+    });
+    const saveRes = handleSaveRoom_({
+      roomCode: roomCode,
+      baseVersion: serverVersion,
+      updatedBy: uName,
+      roomState: room,
+      _internalSave: true
+    });
+    if (!saveRes.ok) return saveRes;
+    handleUpdateUserRoom_({ userId: uId, phone: uPhone, roomCode: roomCode, _internal: true });
+    return { ok: true, status: 'joined', storage: saveRes.storage || 'sheets', version: saveRes.version, room: filterRoomForViewer_(saveRes.room || room, tokenActor) };
+  }
+
+  const reqs = Array.isArray(room.joinRequests) ? room.joinRequests : [];
+  const existingReq = reqs.find(function (r) {
+    return r && ((uId && r.userId === uId) || (uPhone && normalizePhoneServer_(r.phone) === uPhone));
+  });
+  if (existingReq) {
+    return {
+      ok: true,
+      status: 'pending',
+      alreadyRequested: true,
+      storage: getRes.storage || 'sheets',
+      roomCode: roomCode,
+      roomName: room.roomName || 'Phòng của tôi',
+      requestId: existingReq.id
+    };
+  }
+
+  const newReq = {
+    id: 'jr_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+    userId: uId || uPhone,
+    name: uName,
+    phone: uPhone,
+    email: uEmail,
+    requestedAt: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'HH:mm dd/MM/yyyy'),
+    status: 'pending'
+  };
+  room.joinRequests = [newReq].concat(reqs).slice(0, 50);
+
+  const saveRes = handleSaveRoom_({
+    roomCode: roomCode,
+    baseVersion: serverVersion,
+    updatedBy: uName,
+    roomState: room,
+    _internalSave: true
+  });
+  if (!saveRes.ok) return saveRes;
+
+  return {
+    ok: true,
+    status: 'pending',
+    alreadyRequested: false,
+    storage: saveRes.storage || 'sheets',
+    roomCode: roomCode,
+    roomName: room.roomName || 'Phòng của tôi',
+    requestId: newReq.id
+  };
+}
+
+function handleReviewJoinRequest_(data) {
+  const roomCode = normalizeRoomCode_(data.roomCode);
+  const requestId = String(data.requestId || '').trim();
+  const action = String(data.action || '').trim().toLowerCase();
+  const tokenActor = verifySessionToken_(data && data.sessionToken);
+  if (!tokenActor) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để duyệt thành viên.' };
+  }
+  const actor = { id: tokenActor.uid, phone: tokenActor.phone };
+
+  if (!roomCode || !requestId || (action !== 'approve' && action !== 'reject')) {
+    return { ok: false, error: 'Yêu cầu duyệt không hợp lệ.' };
+  }
+
+  const getRes = handleGetRoom_({ roomCode: roomCode, sinceVersion: 0, _internal: true });
+  if (!getRes || !getRes.ok || !getRes.room) {
+    return { ok: false, error: (getRes && getRes.error) || 'Không tìm thấy phòng.' };
+  }
+
+  const room = getRes.room;
+  const serverVersion = Number(getRes.version || room.version || 1);
+
+  if (!isActorOwnerOrDeputy_(room, actor)) {
+    return { ok: false, error: 'Chỉ Chủ phòng hoặc Phó phòng mới có quyền duyệt thành viên tham gia.' };
+  }
+
+  const reqs = Array.isArray(room.joinRequests) ? room.joinRequests : [];
+  const target = reqs.find(function (r) { return r && String(r.id) === requestId; });
+  if (!target) {
+    return { ok: false, error: 'Yêu cầu này đã được xử lý hoặc không còn tồn tại.' };
+  }
+
+  room.joinRequests = reqs.filter(function (r) { return r && String(r.id) !== requestId; });
+  const nowStamp = Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'HH:mm • dd/MM');
+  const actorName = String((actor && actor.name) || 'Chủ/Phó phòng').trim();
+  if (!Array.isArray(room.history)) room.history = [];
+
+  if (action === 'approve') {
+    const members = Array.isArray(room.members) ? room.members : [];
+    const tPhone = normalizePhoneServer_(target.phone || '');
+    const exists = members.some(function (m) {
+      return (target.userId && m.userId === target.userId) || (tPhone && normalizePhoneServer_(m.phone) === tPhone);
+    });
+    if (!exists) {
+      members.push({
+        id: 'm_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        userId: target.userId || tPhone,
+        name: target.name || 'Thành viên mới',
+        phone: tPhone,
+        email: target.email || '',
+        busyDays: [],
+        qrImage: ''
+      });
+      room.members = members;
+    }
+    room.history.unshift({
+      id: 'h_' + Date.now(),
+      time: nowStamp,
+      text: actorName + ' đã duyệt ' + (target.name || 'thành viên mới') + ' gia nhập phòng.'
+    });
+  } else {
+    room.history.unshift({
+      id: 'h_' + Date.now(),
+      time: nowStamp,
+      text: actorName + ' đã từ chối yêu cầu tham gia của ' + (target.name || 'người dùng') + '.'
+    });
+  }
+
+  const saveRes = handleSaveRoom_({
+    roomCode: roomCode,
+    baseVersion: serverVersion,
+    updatedBy: actorName,
+    deletedIds: [requestId],
+    roomState: room,
+    _internalSave: true
+  });
+  if (!saveRes.ok) return saveRes;
+
+  if (action === 'approve') {
+    handleUpdateUserRoom_({ userId: target.userId || '', phone: target.phone || '', roomCode: roomCode, _internal: true });
+  }
+
+  return {
+    ok: true,
+    action: action,
+    storage: saveRes.storage || 'sheets',
+    version: saveRes.version,
+    approvedUser: action === 'approve' ? { name: target.name, phone: target.phone } : null,
+    room: filterRoomForViewer_(saveRes.room || room, tokenActor)
+  };
 }
 
 // ============================================================================
@@ -1618,7 +3351,6 @@ function handleRegisterUser_(data) {
   const phone = normalizePhoneServer_(data.phone);
   const email = String(data.email || '').trim().toLowerCase();
   const name = String(data.name || '').trim();
-  const userId = String(data.id || ('u_' + Date.now())).trim();
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
   const roomCode = data.roomCode ? normalizeRoomCode_(data.roomCode) : '';
@@ -1636,20 +3368,8 @@ function handleRegisterUser_(data) {
     const rowPhone = normalizePhoneServer_(values[i][2]);
     const rowEmail = String(values[i][3] || '').trim().toLowerCase();
     if (rowPhone === phone) {
-      if (upsertIfMissing) {
-        return {
-          ok: true,
-          existed: true,
-          user: {
-            id: String(values[i][0] || userId),
-            name: String(values[i][1] || name),
-            phone: rowPhone,
-            email: rowEmail,
-            emailVerified: String(values[i][4] || '') === 'YES',
-            roomCode: String(values[i][5] || '')
-          }
-        };
-      }
+      // Không trả thông tin tài khoản có sẵn: ai cũng gọi được lệnh này chỉ với một số điện thoại
+      if (upsertIfMissing) return { ok: true, existed: true };
       return { ok: false, error: 'Số điện thoại này đã được đăng ký tài khoản trên hệ thống.' };
     }
     if (email && rowEmail && rowEmail === email) {
@@ -1658,6 +3378,9 @@ function handleRegisterUser_(data) {
     }
   }
 
+  const userId = pickNewUserId_(data.id, function (id) {
+    return values.some(function (row, idx) { return idx > 0 && String(row[0] || '').trim() === id; });
+  });
   const nowStr = Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm:ss');
   sheet.appendRow([
     sanitizeSheetCell_(userId),
@@ -1672,20 +3395,38 @@ function handleRegisterUser_(data) {
     nowStr
   ]);
 
+  const regUserObj = {
+    id: userId,
+    name: name,
+    phone: phone,
+    email: email,
+    emailVerified: emailVerified === 'YES',
+    roomCode: roomCode
+  };
   return {
     ok: true,
-    user: {
-      id: userId,
-      name: name,
-      phone: phone,
-      email: email,
-      emailVerified: emailVerified === 'YES',
-      roomCode: roomCode
-    }
+    user: regUserObj,
+    sessionToken: issueSessionToken_(regUserObj)
   };
 }
 
+// Khóa tạm khi nhập sai mật khẩu nhiều lần cho cùng một SĐT
 function handleLoginUser_(data) {
+  const phone = normalizePhoneServer_(data && data.phone);
+  const cache = CacheService.getScriptCache();
+  const failKey = 'login_fail_' + phone;
+  const fails = Number(cache.get(failKey) || '0');
+  if (phone && fails >= 10) {
+    // Phải giữ code 'wrong_password': máy khách gặp mã lạ sẽ chuyển sang đăng nhập bằng mật khẩu lưu trên máy
+    return { ok: false, code: 'wrong_password', error: 'Bạn đã nhập sai quá 10 lần. Hãy đợi 15 phút rồi thử lại, hoặc bấm "Quên mật khẩu".' };
+  }
+  const res = handleLoginUserCore_(data);
+  if (phone && res && res.ok) cache.remove(failKey);
+  else if (phone && res && res.code === 'wrong_password') cache.put(failKey, String(fails + 1), 900);
+  return res;
+}
+
+function handleLoginUserCore_(data) {
   const sb = getSupabaseConfig_();
   if (sb) return handleLoginUserSupabase_(sb, data);
   const phone = normalizePhoneServer_(data.phone);
@@ -1709,16 +3450,18 @@ function handleLoginUser_(data) {
       const nowStr = Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'dd/MM/yyyy HH:mm:ss');
       sheet.getRange(i + 1, 10).setValue(nowStr);
 
+      const loginUserObj = {
+        id: String(values[i][0] || ''),
+        name: String(values[i][1] || ''),
+        phone: rowPhone,
+        email: String(values[i][3] || '').trim().toLowerCase(),
+        emailVerified: String(values[i][4] || '') === 'YES',
+        roomCode: String(values[i][5] || '').trim().toUpperCase()
+      };
       return {
         ok: true,
-        user: {
-          id: String(values[i][0] || ''),
-          name: String(values[i][1] || ''),
-          phone: rowPhone,
-          email: String(values[i][3] || '').trim().toLowerCase(),
-          emailVerified: String(values[i][4] || '') === 'YES',
-          roomCode: String(values[i][5] || '').trim().toUpperCase()
-        }
+        user: loginUserObj,
+        sessionToken: issueSessionToken_(loginUserObj)
       };
     }
   }
@@ -1726,6 +3469,13 @@ function handleLoginUser_(data) {
 }
 
 function handleUpdateUserRoom_(data) {
+  if (!(data && data._internal)) {
+    const actor = verifySessionToken_(data && data.sessionToken);
+    if (!actor) {
+      return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để cập nhật phòng.' };
+    }
+    data = Object.assign({}, data, { userId: actor.uid, phone: actor.phone });
+  }
   const sb = getSupabaseConfig_();
   if (sb) return handleUpdateUserRoomSupabase_(sb, data);
   const phone = normalizePhoneServer_(data.phone);
@@ -1764,15 +3514,56 @@ function handleFindUserForReset_(data) {
       return {
         ok: true,
         user: {
-          id: String(values[i][0] || ''),
-          name: String(values[i][1] || ''),
           phone: rowPhone,
-          email: rowEmail
+          maskedName: maskName_(values[i][1] || ''),
+          maskedEmail: maskEmail_(rowEmail),
+          hasEmail: !!rowEmail
         }
       };
     }
   }
   return { ok: false, error: 'Không tìm thấy tài khoản trên hệ thống.' };
+}
+
+
+function handleListUsersAdmin_(data) {
+  const actor = verifySessionToken_(data && data.sessionToken);
+  if (!actor || !isActorServerAdmin_(actor)) {
+    return { ok: false, error: 'Chỉ quản trị viên mới có quyền xem danh sách tài khoản hệ thống.' };
+  }
+  const sb = getSupabaseConfig_();
+  if (sb) {
+    const res = supabaseRequest_(sb, 'get', 'rm_users?select=id,name,phone,email,email_verified,room_code,created_at,last_login_at&order=created_at.desc&limit=500');
+    if (!res.ok) return { ok: false, error: 'Không thể tải danh sách tài khoản từ Supabase.' };
+    const users = (Array.isArray(res.data) ? res.data : []).map(function (u) {
+      return {
+        id: u.id,
+        name: u.name,
+        phone: u.phone,
+        email: u.email || '',
+        emailVerified: !!u.email_verified,
+        roomCode: u.room_code || '',
+        createdAt: u.created_at || '',
+        lastLoginAt: u.last_login_at || ''
+      };
+    });
+    return { ok: true, storage: 'supabase', count: users.length, users: users };
+  }
+  const sheet = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a');
+  const values = sheet.getDataRange().getValues();
+  const users = [];
+  for (let i = 1; i < values.length; i++) {
+    if (!values[i][2]) continue;
+    users.push({
+      id: String(values[i][0] || ''),
+      name: String(values[i][1] || ''),
+      phone: normalizePhoneServer_(values[i][2]),
+      email: String(values[i][3] || ''),
+      emailVerified: String(values[i][4]) === 'TRUE',
+      roomCode: String(values[i][5] || '')
+    });
+  }
+  return { ok: true, storage: 'sheets', count: users.length, users: users };
 }
 
 function handleResetUserPassword_(data) {
@@ -1781,19 +3572,210 @@ function handleResetUserPassword_(data) {
   const phone = normalizePhoneServer_(data.phone);
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
+  const otpCode = String(data.otpCode || data.code || '').trim();
   if (!phone || !passwordHash || !passwordSalt) {
     return { ok: false, error: 'Thiếu dữ liệu đặt lại mật khẩu.' };
+  }
+  if (!/^\d{6}$/.test(otpCode)) {
+    return { ok: false, error: 'Bắt buộc phải có mã OTP 6 số gửi qua Gmail để đặt lại mật khẩu.' };
   }
 
   const sheet = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a');
   const values = sheet.getDataRange().getValues();
   for (let i = 1; i < values.length; i++) {
     if (normalizePhoneServer_(values[i][2]) === phone) {
+      const userEmail = String(values[i][3] || '').trim().toLowerCase();
+      if (!userEmail) return { ok: false, error: 'Tài khoản này chưa liên kết Gmail để xác thực OTP.' };
+      const otpCheck = handleVerifyEmailOtp_({ email: userEmail, code: otpCode });
+      if (!otpCheck.ok || !otpCheck.verified) {
+        return { ok: false, error: otpCheck.error || 'Mã OTP Gmail không hợp lệ hoặc đã hết hạn.' };
+      }
       sheet.getRange(i + 1, 7, 1, 2).setValues([[sanitizeSheetCell_(passwordHash), sanitizeSheetCell_(passwordSalt)]]);
+      revokeSessionsOfUser_(values[i][0]);
       return { ok: true };
     }
   }
   return { ok: false, error: 'Không tìm thấy tài khoản để đặt lại mật khẩu.' };
+}
+
+
+function handleUpdateUserProfile_(data) {
+  const actor = verifySessionToken_(data && data.sessionToken);
+  if (!actor) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để cập nhật thông tin tài khoản.' };
+  }
+  // Danh tính CHỈ lấy từ phiên đăng nhập đã ký. KHÔNG dùng data.userId / data.oldPhone do máy khách gửi lên.
+  const actorUid = String(actor.uid || '').trim();
+  const actorPhone = normalizePhoneServer_(actor.phone || '');
+  if (!actorUid && !actorPhone) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để cập nhật thông tin tài khoản.' };
+  }
+  const newName = String(data.name || '').trim();
+  const newPhone = normalizePhoneServer_(data.phone || '');
+  const newEmail = String(data.email || '').trim().toLowerCase();
+  const otpCode = String(data.otpCode || '').trim();
+
+  if (!newName || !newPhone) {
+    return { ok: false, error: 'Thiếu họ tên hoặc số điện thoại hợp lệ.' };
+  }
+  if (!/^\d{6}$/.test(otpCode)) {
+    return { ok: false, error: 'Bắt buộc nhập đủ 6 chữ số OTP gửi về Gmail để xác thực thay đổi.' };
+  }
+
+  // Luôn lấy Gmail HIỆN CÓ trên server để kiểm tra OTP (chống kẻ lạ tự gửi OTP về Gmail của họ để chiếm tài khoản)
+  let verifiedTargetEmail = '';
+  let account = null; // { id, phone, email } của chính người đang đăng nhập, đọc từ máy chủ
+  const sbCheck = getSupabaseConfig_();
+  if (sbCheck) {
+    const fKey = actorUid ? ('id=eq.' + encodeURIComponent(actorUid)) : ('phone=eq.' + encodeURIComponent(actorPhone));
+    const curU = supabaseRequest_(sbCheck, 'get', 'rm_users?select=id,phone,email&' + fKey + '&limit=1');
+    if (!curU.ok) {
+      return { ok: false, error: 'Không đọc được tài khoản trên máy chủ (HTTP ' + curU.status + '). Vui lòng thử lại.' };
+    }
+    if (Array.isArray(curU.data) && curU.data.length) account = curU.data[0];
+  } else {
+    const vals = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a').getDataRange().getValues();
+    for (let i = 1; i < vals.length; i++) {
+      const rowId = String(vals[i][0] || '').trim();
+      const rowPhone = normalizePhoneServer_(vals[i][2]);
+      if (actorUid ? rowId === actorUid : rowPhone === actorPhone) {
+        account = { id: rowId, phone: rowPhone, email: vals[i][3] };
+        break;
+      }
+    }
+  }
+  if (!account) {
+    return { ok: false, code: 'auth_required', error: 'Không tìm thấy tài khoản của phiên đăng nhập này. Vui lòng đăng nhập lại.' };
+  }
+  const userId = String(account.id || '').trim();
+  const oldPhone = normalizePhoneServer_(account.phone || '');
+  verifiedTargetEmail = String(account.email || '').trim().toLowerCase();
+  // Nếu tài khoản chưa từng có email -> xác thực bằng email mới nhập
+  const requiredOtpEmail = verifiedTargetEmail || newEmail;
+  if (!requiredOtpEmail) {
+    return { ok: false, error: 'Cần có địa chỉ Gmail hợp lệ để xác thực OTP.' };
+  }
+
+  const otpRes = handleVerifyEmailOtp_({ email: requiredOtpEmail, code: otpCode });
+  if (!otpRes || !otpRes.ok || !otpRes.verified) {
+    return { ok: false, error: (otpRes && otpRes.error) || ('Mã OTP phải được gửi và xác thực từ Gmail ' + requiredOtpEmail + '.') };
+  }
+
+  const sb = getSupabaseConfig_();
+  if (sb) {
+    // Kiểm tra trùng SĐT mới với tài khoản khác
+    if (newPhone && newPhone !== oldPhone) {
+      const dupP = supabaseRequest_(sb, 'get', 'rm_users?select=id&phone=eq.' + encodeURIComponent(newPhone) + '&limit=1');
+      if (dupP.ok && Array.isArray(dupP.data) && dupP.data.length && String(dupP.data[0].id) !== userId) {
+        return { ok: false, error: 'Số điện thoại mới đã được tài khoản khác sử dụng.' };
+      }
+    }
+    if (newEmail) {
+      const dupE = findSbUsersByEmail_(sb, newEmail, 'id,email');
+      if (dupE.ok && Array.isArray(dupE.data) && dupE.data.some(function (u) { return String(u.id) !== userId; })) {
+        return { ok: false, error: 'Email này đã được đăng ký cho tài khoản khác.' };
+      }
+    }
+
+    const filter = userId
+      ? ('id=eq.' + encodeURIComponent(userId))
+      : ('phone=eq.' + encodeURIComponent(oldPhone));
+    const patch = supabaseRequest_(sb, 'patch', 'rm_users?' + filter, {
+      name: newName,
+      phone: newPhone,
+      email: newEmail || null,
+      email_verified: !!newEmail
+    }, { 'Prefer': 'return=representation' });
+    if (!patch.ok) {
+      return { ok: false, error: 'Lỗi cập nhật tài khoản trên Supabase (HTTP ' + patch.status + ').' };
+    }
+    if (!Array.isArray(patch.data) || !patch.data.length) {
+      return { ok: false, error: 'Không tìm thấy tài khoản để cập nhật. Vui lòng đăng nhập lại.' };
+    }
+    try {
+      const updatedRow = Array.isArray(patch.data) && patch.data.length ? patch.data[0] : null;
+      const uRoomCode = normalizeRoomCode_((updatedRow && updatedRow.room_code) || '');
+      // Thử lại tối đa 3 lần nếu đúng lúc đó có người khác vừa lưu phòng
+      for (let tryNo = 0; tryNo < 3 && uRoomCode && uRoomCode !== 'DEFAULT'; tryNo++) {
+        let saved = true;
+        const rGet = supabaseRequest_(sb, 'get', 'rm_rooms?select=version,members,room_state&room_code=eq.' + encodeURIComponent(uRoomCode) + '&limit=1');
+        if (rGet.ok && Array.isArray(rGet.data) && rGet.data.length) {
+          const rRow = rGet.data[0];
+          const rState = (rRow.room_state && typeof rRow.room_state === 'object') ? rRow.room_state : null;
+          if (rState && Array.isArray(rState.members)) {
+            let changed = false;
+            rState.members = rState.members.map(function (m) {
+              if (!m) return m;
+              const match = (userId && m.userId && String(m.userId).trim() === userId) ||
+                            (oldPhone && normalizePhoneServer_(m.phone) === oldPhone);
+              if (match) {
+                changed = true;
+                return Object.assign({}, m, { name: newName, phone: newPhone, email: newEmail });
+              }
+              return m;
+            });
+            if (changed) {
+              const nextV = Number(rRow.version || 1) + 1;
+              rState.version = nextV;
+              const rPatch = supabaseRequest_(sb, 'patch', 'rm_rooms?room_code=eq.' + encodeURIComponent(uRoomCode) + '&version=eq.' + Number(rRow.version || 1), {
+                version: nextV,
+                members: rState.members,
+                room_state: rState
+              }, { 'Prefer': 'return=representation' });
+              saved = !!(rPatch.ok && Array.isArray(rPatch.data) && rPatch.data.length);
+            }
+          }
+        }
+        if (saved) break;
+      }
+    } catch (_) {}
+    return {
+      ok: true,
+      storage: 'supabase',
+      verified: true,
+      sessionToken: issueSessionToken_({ id: userId, name: newName, phone: newPhone, email: newEmail }),
+      user: { id: userId, name: newName, phone: newPhone, email: newEmail, emailVerified: !!newEmail }
+    };
+  }
+
+  // Fallback Google Sheet Users
+  const sheet = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a');
+  const values = sheet.getDataRange().getValues();
+  let targetRow = -1;
+  for (let i = 1; i < values.length; i++) {
+    const rId = String(values[i][0] || '').trim();
+    const rPhone = normalizePhoneServer_(values[i][2]);
+    const rEmail = String(values[i][3] || '').trim().toLowerCase();
+    const isTarget = userId ? rId === userId : rPhone === oldPhone;
+    if (isTarget) {
+      targetRow = i + 1;
+      continue;
+    }
+    if (newPhone && rPhone === newPhone) {
+      return { ok: false, error: 'Số điện thoại mới đã được tài khoản khác sử dụng.' };
+    }
+    if (newEmail && rEmail && rEmail === newEmail) {
+      return { ok: false, error: 'Email này đã được đăng ký cho tài khoản khác.' };
+    }
+  }
+  if (targetRow === -1) {
+    return { ok: false, error: 'Không tìm thấy tài khoản để cập nhật. Vui lòng đăng nhập lại.' };
+  }
+  if (targetRow !== -1) {
+    sheet.getRange(targetRow, 2, 1, 4).setValues([[
+      sanitizeSheetCell_(newName),
+      "'" + newPhone,
+      sanitizeSheetCell_(newEmail),
+      newEmail ? 'YES' : 'NO'
+    ]]);
+  }
+  return {
+    ok: true,
+    storage: 'sheets',
+    verified: true,
+    sessionToken: issueSessionToken_({ id: userId, name: newName, phone: newPhone, email: newEmail }),
+    user: { id: userId, name: newName, phone: newPhone, email: newEmail, emailVerified: !!newEmail }
+  };
 }
 
 // ============================================================================
@@ -1983,6 +3965,10 @@ function callClaudeFallback_(apiKey, claudeModel, claudeBaseUrl, systemText, gem
 }
 
 function handleAiChat_(data) {
+  const aiActor = verifySessionToken_(data && data.sessionToken);
+  if (!aiActor) {
+    return { ok: false, code: 'auth_required', error: 'Vui lòng đăng nhập lại để sử dụng Trợ lý AI.' };
+  }
   const props = PropertiesService.getScriptProperties();
   const geminiKeys = getConfiguredGeminiKeys_(props);
   const claudeKey = String(props.getProperty('CLAUDE_API_KEY') || '').trim();

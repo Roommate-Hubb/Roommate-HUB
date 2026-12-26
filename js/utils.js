@@ -482,8 +482,10 @@ function fmtVND(n) {
 
 function fmtDateVN(iso) {
   if (!iso) return '';
-  const parts = iso.split('-');
-  if (parts.length !== 3) return iso;
+  // Bỏ ký tự có thể tạo thẻ HTML: kết quả hàm này được chèn thẳng vào innerHTML ở nhiều nơi
+  const clean = String(iso).replace(/[<>"'&]/g, '');
+  const parts = clean.split('-');
+  if (parts.length !== 3) return clean;
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
@@ -557,6 +559,12 @@ function fallbackCopy(text, successMsg) {
   document.body.removeChild(ta);
 }
 
+function syncBodyModalScrollLock() {
+  if (typeof document === 'undefined' || !document.body) return;
+  const openCount = document.querySelectorAll('.modal-backdrop.flex:not(.hidden)').length;
+  document.body.style.overflow = openCount > 0 ? 'hidden' : '';
+}
+
 function openModal(id) {
   const m = document.getElementById(id);
   if (!m) return;
@@ -566,6 +574,7 @@ function openModal(id) {
   }
   m.classList.remove('hidden', 'modal-closing');
   m.classList.add('flex');
+  syncBodyModalScrollLock();
   if (window.lucide) lucide.createIcons();
 }
 
@@ -575,6 +584,7 @@ function closeModal(id) {
   if (typeof prefersReducedMotion === 'function' && prefersReducedMotion()) {
     m.classList.add('hidden');
     m.classList.remove('flex', 'modal-closing');
+    syncBodyModalScrollLock();
     return;
   }
   m.classList.add('modal-closing');
@@ -583,7 +593,19 @@ function closeModal(id) {
     m.classList.add('hidden');
     m.classList.remove('flex', 'modal-closing');
     m.__closeTimer = null;
+    syncBodyModalScrollLock();
   }, 180);
+}
+
+if (typeof document !== 'undefined' && !window.__rmhEscModalBound) {
+  window.__rmhEscModalBound = true;
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const openModals = Array.from(document.querySelectorAll('.modal-backdrop.flex:not(.hidden)'));
+    if (!openModals.length) return;
+    const topModal = openModals[openModals.length - 1];
+    if (topModal && topModal.id) closeModal(topModal.id);
+  });
 }
 
 let __uidCounter = 0;
@@ -598,4 +620,96 @@ function getInitials(name) {
   if (!parts.length) return '?';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function parseMoneyInput(val) {
+  if (typeof val === 'number') {
+    return (Number.isFinite(val) && val > 0) ? Math.round(val) : 0;
+  }
+  const raw = String(val || '').trim().toLowerCase();
+  if (!raw) return 0;
+  // Từ chối rõ ràng số âm, khoảng tiền ("50k-60k", "50~60k") hoặc biểu thức không rõ ràng
+  if (raw.startsWith('-') || /[-~–—+\/*=]/.test(raw)) return 0;
+  const norm = raw.replace(/(?:đồng|dong|vnđ|vnd|đ)\s*$/gi, '').trim();
+  if (!norm) return 0;
+  const parseUnitNumber = (numStr) => {
+    // Nếu dạng phân cách hàng nghìn (VD: "1.500", "1,500", "1.200.000") -> bỏ dấu chấm/phẩy
+    if (/^\d{1,3}(?:[.,]\d{3})+$/.test(numStr)) {
+      return parseInt(numStr.replace(/[.,]/g, ''), 10);
+    }
+    if (/^\d+[.,]\d+$/.test(numStr)) {
+      return parseFloat(numStr.replace(',', '.'));
+    }
+    if (/^\d+$/.test(numStr)) {
+      return parseInt(numStr, 10);
+    }
+    return NaN;
+  };
+  // "nửa triệu" / "nua trieu"
+  if (/^n[ửu]a\s*(tr|tri[ệe]u)$/.test(norm)) return 500000;
+  // "1tr5", "1tr25", "2 triệu 5" -> 1500000, 1250000, 2500000
+  let m = norm.match(/^(\d+)\s*(?:tr|tri[ệe]u)\s*(\d+)$/);
+  if (m) {
+    const whole = parseInt(m[1], 10);
+    const fracStr = m[2];
+    const frac = parseInt(fracStr, 10) * Math.pow(10, Math.max(0, 6 - fracStr.length));
+    return Math.round(whole * 1000000 + frac);
+  }
+  // "1.5tr", "1,5 triệu", "2 triệu đồng", "1.500tr"
+  m = norm.match(/^(\d+(?:[.,]\d+)*)\s*(?:tr|tri[ệe]u)$/);
+  if (m) {
+    const num = parseUnitNumber(m[1]);
+    return Number.isFinite(num) && num > 0 ? Math.round(num * 1000000) : 0;
+  }
+  // "25k5", "1k5" -> 25500, 1500
+  m = norm.match(/^(\d+)\s*(?:k|ngh[ìi]n|ng[àa]n)\s*(\d+)$/);
+  if (m) {
+    const whole = parseInt(m[1], 10);
+    const fracStr = m[2];
+    const frac = parseInt(fracStr, 10) * Math.pow(10, Math.max(0, 3 - fracStr.length));
+    return Math.round(whole * 1000 + frac);
+  }
+  // "350k", "1.500k", "1,500k", "350 nghìn đồng", "1.5k"
+  m = norm.match(/^(\d+(?:[.,]\d+)*)\s*(?:k|ngh[ìi]n|ng[àa]n)$/);
+  if (m) {
+    const num = parseUnitNumber(m[1]);
+    return Number.isFinite(num) && num > 0 ? Math.round(num * 1000) : 0;
+  }
+  // Chỉ chấp nhận số nguyên thuần hoặc có dấu phân cách hàng nghìn rõ ràng (VD: "350000", "350.000", "1,500,000", "350 000")
+  if (/^\d+$/.test(norm)) {
+    return parseInt(norm, 10) || 0;
+  }
+  if (/^\d{1,3}(?:[.,\s]\d{3})+$/.test(norm)) {
+    return parseInt(norm.replace(/[.,\s]/g, ''), 10) || 0;
+  }
+  // Các cách ghép: "1tr500k", "1 triệu rưỡi", "1 tỷ", "2 củ", "1m5", "5 xị"
+  const unitOf = u => /^(?:tỷ|tỉ|ty)$/.test(u) ? 1e9
+    : /^(?:triệu|trieu|tr|m|củ|cu)$/.test(u) ? 1e6
+    : /^(?:xị|xi)$/.test(u) ? 1e5
+    : /^(?:nghìn|nghin|ngàn|ngan|k)$/.test(u) ? 1e3 : 0;
+  let rest = norm.normalize('NFC'), total = 0, lastUnit = Infinity;
+  while (rest) {
+    const part = rest.match(/^(\d+(?:[.,]\d+)*)\s*([^\d\s.,]+)\s*/);
+    if (!part) {
+      // Số lẻ cuối: "1m5" = 1,5 triệu
+      if (lastUnit !== Infinity && /^\d{1,3}$/.test(rest)) return Math.round(total + Number(rest) * lastUnit / Math.pow(10, rest.length));
+      return 0;
+    }
+    const unit = unitOf(part[2]);
+    const num = parseUnitNumber(part[1]);
+    if (!unit || unit >= lastUnit || !(num > 0)) return 0;
+    total += num * unit;
+    lastUnit = unit;
+    rest = rest.slice(part[0].length);
+    if (/^(?:rưỡi|ruoi)$/.test(rest)) return Math.round(total + unit / 2);
+  }
+  return Math.round(total);
+}
+
+function sanitizeSafeImageSrc(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) return s;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(s)) return s;
+  return '';
 }

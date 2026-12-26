@@ -159,19 +159,36 @@ function hideAuthScreen() {
   resetAllPasswordVisibility();
   if (typeof resetAIChatBox === 'function') resetAIChatBox();
   state = loadStateForUser(currentUser);
+  if (typeof reloadPendingSyncBuffersForScope === 'function') reloadPendingSyncBuffersForScope();
   applyTheme();
   ensureCurrentUserInRoom();
 
   const params = new URLSearchParams(window.location.search);
   const invCode = params.get('invite');
   if (invCode && currentUser) {
-    joinCurrentUserToRoom(invCode, false);
+    const handledKey = `${currentUser.id || currentUser.phone || ''}|${String(invCode).trim().toUpperCase()}`;
+    let alreadyHandled = false;
+    try { alreadyHandled = sessionStorage.getItem('rmh_handled_invite_v1') === handledKey; } catch (_) {}
+    if (!alreadyHandled) {
+      Promise.resolve(joinCurrentUserToRoom(invCode, true)).then(ok => {
+        if (!ok) return;
+        try { sessionStorage.setItem('rmh_handled_invite_v1', handledKey); } catch (_) {}
+        try {
+          const p2 = new URLSearchParams(window.location.search);
+          p2.delete('invite');
+          const nextUrl = window.location.pathname + (p2.toString() ? '?' + p2.toString() : '') + window.location.hash;
+          window.history.replaceState({}, '', nextUrl);
+        } catch (_) {}
+      });
+    }
   }
 }
 
 function switchAuthMode(mode) {
   const loginF = document.getElementById('loginForm');
   const regF = document.getElementById('registerForm');
+  const titleEl = document.querySelector('#authScreen h1.auth-brand-title');
+  if (titleEl) titleEl.textContent = mode === 'register' ? 'Tạo tài khoản mới' : 'Chào mừng trở lại';
   const fgF = document.getElementById('forgotFormWrap');
   loginF.classList.toggle('hidden', mode !== 'login');
   regF.classList.toggle('hidden', mode !== 'register');
@@ -193,23 +210,39 @@ function switchAuthMode(mode) {
   }
 }
 
+let serverClockOffsetMs = 0;
+function getServerNowMs() {
+  return Date.now() + serverClockOffsetMs;
+}
+function syncServerClockOffset(serverTime) {
+  const st = Number(serverTime || 0);
+  if (st > 1600000000000) serverClockOffsetMs = st - Date.now();
+}
+
 async function callCloudAuthApi(payload) {
   const url = (typeof getActiveAppsScriptUrl === 'function'
     ? getActiveAppsScriptUrl()
     : (typeof APPS_SCRIPT_URL !== 'undefined' ? APPS_SCRIPT_URL : '')
   ).trim();
-  if (!url) return { ok: false, offline: true, error: 'Chưa cấu hình APPS_SCRIPT_URL.' };
+  if (!url) return { ok: false, offline: true, unconfigured: true, error: 'Chưa cấu hình APPS_SCRIPT_URL.' };
+  const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 18000) : null;
   try {
     const secret = (typeof APPS_SCRIPT_SECRET !== 'undefined' ? String(APPS_SCRIPT_SECRET || '') : '').trim();
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ ...payload, secret })
+      signal: ctrl ? ctrl.signal : undefined,
+      body: JSON.stringify({ ...payload, secret, sessionToken: (payload && payload.sessionToken) || (typeof currentUser !== 'undefined' && currentUser && currentUser.sessionToken) || '' })
     });
     const data = await res.json().catch(() => ({}));
+    if (data && typeof data === 'object' && data.serverTime) syncServerClockOffset(data.serverTime);
     return data && typeof data === 'object' ? data : { ok: false, error: 'Phản hồi máy chủ không hợp lệ.' };
   } catch (e) {
-    return { ok: false, offline: true, error: 'Không kết nối được tới Google Sheet.' };
+    const isTimeout = e && e.name === 'AbortError';
+    return { ok: false, offline: true, error: isTimeout ? 'Máy chủ phản hồi quá lâu (hết thời gian chờ). Vui lòng thử lại.' : 'Không kết nối được tới máy chủ đồng bộ.' };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -217,16 +250,21 @@ function buildCompactCloudRoomPayload(roomState) {
   if (!roomState || typeof roomState !== 'object') return null;
   return {
     ...roomState,
-    members: (roomState.members || []).map(m => ({
-      id: m.id,
-      userId: m.userId || '',
-      name: m.name,
-      phone: m.phone || '',
-      email: m.email || '',
-      busyDays: Array.isArray(m.busyDays) ? m.busyDays : [],
-      qrImage: ''
-    })),
-    theme: roomState.theme ? { ...roomState.theme, customBgImage: '' } : undefined
+    members: (roomState.members || []).map(m => {
+      const rawQr = typeof m.qrImage === 'string' ? m.qrImage.trim() : '';
+      const safeQr = (rawQr.startsWith('data:image/') && rawQr.length <= 220000) ? rawQr : '';
+      return {
+        id: m.id,
+        userId: m.userId || '',
+        name: m.name,
+        phone: m.phone || '',
+        email: m.email || '',
+        busyDays: Array.isArray(m.busyDays) ? m.busyDays : [],
+        busyDaysUpdatedAt: Number(m.busyDaysUpdatedAt || 0),
+        qrImage: safeQr
+      };
+    }),
+    theme: undefined
   };
 }
 
@@ -243,6 +281,8 @@ async function saveRoomToCloud(roomState, opts = {}) {
     baseVersion: Number(roomState.version || 0),
     updatedBy: (currentUser && (currentUser.name || currentUser.phone)) || '',
     deletedIds: Array.isArray(opts.deletedIds) ? opts.deletedIds : [],
+    dirty: (opts && opts.dirty && typeof opts.dirty === 'object') ? opts.dirty : null,
+    forceReplace: !!opts.forceReplace,
     members: compact.members,
     roomState: compact
   });
@@ -270,6 +310,63 @@ function syncUserRoomCodeToCloud(user) {
   });
 }
 
+async function reviewJoinRequestOnCloud(requestId, action) {
+  if (!currentUser || !state || !state.roomCode) return { ok: false, error: 'Chưa xác định phòng.' };
+  // Phản hồi duyệt sẽ thay bản trên máy bằng bản máy chủ, nên phải gửi nốt thay đổi đang chờ trước
+  if (hasPendingCloudSync() && getActiveAppsScriptUrl()) {
+    await flushCloudRoomSync();
+    if (isCloudSyncFlagged()) return { ok: false, error: 'Thay đổi trên máy chưa gửi xong. Hãy kiểm tra mạng rồi bấm lại sau vài giây.' };
+  }
+  const res = await callCloudAuthApi({
+    event: 'review_join_request',
+    roomCode: state.roomCode,
+    requestId,
+    action,
+    actor: {
+      userId: currentUser.id || '',
+      phone: currentUser.phone || '',
+      name: currentUser.name || ''
+    }
+  });
+  if (res && res.ok && res.room && typeof applyCloudRoomToLocal === 'function') {
+    applyCloudRoomToLocal(res.room, { preserveUiState: true });
+    if (typeof syncScheduleAfterChange === 'function' && action === 'approve') {
+      syncScheduleAfterChange();
+      saveState();
+    }
+    renderAll();
+    if (typeof renderMembersModal === 'function') renderMembersModal();
+  }
+  return res;
+}
+
+function finalizeSwitchToApprovedRoom(cloudRoom, targetCode, showNotice) {
+  const myPhone = normalizePhone(currentUser.phone);
+  const myId = currentUser.id || myPhone;
+  // Gửi nốt thay đổi của phòng đang mở TRƯỚC khi đổi currentUser.roomCode và state
+  const hadPending = typeof hasPendingCloudSync === 'function' && hasPendingCloudSync();
+  const isSameRoom = !!(state && String(state.roomCode || '').toUpperCase() === targetCode);
+  if (hadPending && typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
+  delete currentUser.pendingJoinRoomCode;
+  currentUser.roomCode = targetCode;
+  const acc = accounts.find(a => (currentUser.id && a.id === currentUser.id) || normalizePhone(a.phone) === myPhone);
+  if (acc) {
+    acc.roomCode = targetCode;
+    saveAccounts(accounts);
+  }
+  saveSession(currentUser);
+  syncUserRoomCodeToCloud(currentUser);
+  // Đang ở đúng phòng này mà còn thay đổi chưa gửi thì giữ bản trên máy, lượt gửi ở trên sẽ tự gộp
+  if (!(isSameRoom && hadPending)) applyCloudRoomToLocal(cloudRoom, { preserveUiState: false });
+  applyTheme();
+  renderAll();
+  const joinInp = document.getElementById('joinCodeInput');
+  if (joinInp) joinInp.value = '';
+  if (typeof closeModal === 'function') closeModal('inviteModal');
+  if (showNotice) showToast(`Chào mừng ${currentUser.name} đã vào phòng ${state.roomName} (${targetCode})!`, 'success');
+  return true;
+}
+
 function joinCurrentUserToRoom(code, showNotice = true) {
   if (!currentUser) return false;
   const targetCode = String(code || '').trim().toUpperCase();
@@ -278,87 +375,104 @@ function joinCurrentUserToRoom(code, showNotice = true) {
     return false;
   }
 
+  const myPhone = normalizePhone(currentUser.phone);
+  const myId = currentUser.id || myPhone;
   const rooms = loadRoomsMap();
-  if (!rooms[targetCode]) {
-    if (showNotice) showToast(`Đang tìm mã phòng "${targetCode}" trên Google Sheet...`, 'dark');
-    fetchRoomFromCloud(targetCode).then(cloudRoom => {
-      if (!cloudRoom) {
-        if (showNotice) {
-          showToast(`Mã phòng "${targetCode}" chưa có trên Google Sheet. Hãy nhờ chủ phòng bấm "Mời QR" trước.`, 'error');
-        }
-        return;
+  const localRoom = rooms[targetCode];
+  const alreadyLocalMember = !!(localRoom && Array.isArray(localRoom.members) && localRoom.members.some(
+    m => (m.userId && m.userId === myId) || (myPhone && normalizePhone(m.phone) === myPhone)
+  ));
+
+  // Luồng trực tuyến qua Supabase/Apps Script: LUÔN kiểm tra với máy chủ trước (tránh máy cũ tin cache sau khi bị xóa/Đặt lại phòng)
+  const me = currentUser;
+  if (showNotice) showToast(`Đang gửi yêu cầu tham gia phòng "${targetCode}"...`, 'dark');
+  return callCloudAuthApi({
+    event: 'request_join_room',
+    roomCode: targetCode,
+    user: {
+      id: myId,
+      name: currentUser.name,
+      phone: currentUser.phone,
+      email: currentUser.email || ''
+    }
+  }).then(res => {
+    if (currentUser !== me) return false; // đã đăng xuất hoặc đổi tài khoản trong lúc chờ
+    if (res && res.ok) {
+      if (res.status === 'already_member' || res.status === 'joined') {
+        finalizeSwitchToApprovedRoom(res.room, targetCode, showNotice);
+        return true;
       }
-      const nextRooms = loadRoomsMap();
-      const imported = Array.isArray(cloudRoom.expenses)
-        ? normalizeRoomState({ ...cloudRoom, roomCode: targetCode }, currentUser)
-        : createDefaultState(null, targetCode);
-      imported.roomName = cloudRoom.roomName || imported.roomName || 'Phòng của tôi';
-      imported.paymentDueDay = cloudRoom.paymentDueDay || imported.paymentDueDay || 5;
-      if (cloudRoom.monthlyBudget) imported.monthlyBudget = Number(cloudRoom.monthlyBudget) || 1500000;
-      if (Array.isArray(cloudRoom.members)) imported.members = cloudRoom.members;
-      imported.version = Number(cloudRoom.version || 1);
-      const cloudOwner = (cloudRoom.ownerMemberId && imported.members.find(m => m.id === cloudRoom.ownerMemberId))
-        || imported.members[0]
-        || null;
-      if (cloudOwner) {
-        imported.ownerMemberId = cloudOwner.id;
-        if (cloudOwner.phone) imported.feedbackAdmin.ownerPhone = normalizePhone(cloudOwner.phone);
-        if (cloudOwner.email) imported.feedbackAdmin.ownerEmail = cloudOwner.email;
-      }
-      nextRooms[targetCode] = imported;
-      saveRoomsMap(nextRooms);
-      if (joinCurrentUserToRoom(targetCode, showNotice)) {
+      if (res.status === 'pending') {
+        currentUser.pendingJoinRoomCode = targetCode;
+        saveSession(currentUser);
+        renderPendingJoinStatusBanner();
         const joinInp = document.getElementById('joinCodeInput');
         if (joinInp) joinInp.value = '';
         if (typeof closeModal === 'function') closeModal('inviteModal');
+        showToast(
+          res.alreadyRequested
+            ? `Bạn đã gửi yêu cầu vào phòng ${res.roomName || targetCode} rồi. Vui lòng chờ Chủ phòng hoặc Phó phòng duyệt!`
+            : `Đã gửi yêu cầu vào phòng ${res.roomName || targetCode}! Vui lòng chờ Chủ phòng hoặc Phó phòng duyệt.`,
+          'success'
+        );
+        return true;
       }
-    });
+    }
+
+    // Đã cấu hình máy chủ nhưng mất mạng hoặc hết giờ chờ: KHÔNG tự ghi yêu cầu/thành viên vào bản trên máy
+    if (res && res.offline && !res.unconfigured) {
+      if (alreadyLocalMember) {
+        const isOpenRoom = !!(state && String(state.roomCode || '').toUpperCase() === targetCode);
+        if (!isOpenRoom) finalizeSwitchToApprovedRoom(loadRoomsMap()[targetCode] || localRoom, targetCode, showNotice);
+        else if (showNotice) showToast('Bạn đang ở phòng này rồi. Hiện chưa có mạng nên chưa cập nhật được dữ liệu mới.', 'dark');
+        return true;
+      }
+      showToast(`Chưa xác nhận được yêu cầu vào phòng "${targetCode}" vì mất mạng hoặc máy chủ phản hồi chậm. Khi có mạng, bạn bấm tham gia lại nhé (bấm lại không bị gửi trùng).`, 'error');
+      return false;
+    }
+
+    // Chế độ chạy cục bộ (chưa cấu hình máy chủ): dùng phòng có sẵn trên cùng thiết bị
+    if (res && res.unconfigured && localRoom) {
+      if (alreadyLocalMember) {
+        finalizeSwitchToApprovedRoom(localRoom, targetCode, showNotice);
+        return true;
+      }
+      if (localRoom.requireJoinApproval !== false) {
+        if (!Array.isArray(localRoom.joinRequests)) localRoom.joinRequests = [];
+        if (!localRoom.joinRequests.some(r => (r.userId === myId) || (myPhone && normalizePhone(r.phone) === myPhone))) {
+          localRoom.joinRequests.unshift({
+            id: generateUid('jr'),
+            userId: myId,
+            name: currentUser.name,
+            phone: currentUser.phone,
+            email: currentUser.email || '',
+            requestedAt: 'Vừa gửi',
+            status: 'pending'
+          });
+          rooms[targetCode] = localRoom;
+          saveRoomsMap(rooms);
+        }
+        showToast(`Đã gửi yêu cầu vào phòng ${localRoom.roomName} — đang chờ Chủ phòng/Phó phòng duyệt.`, 'success');
+        return true;
+      }
+      localRoom.members.push({
+        id: generateUid('m'),
+        userId: myId,
+        name: currentUser.name,
+        phone: currentUser.phone,
+        email: currentUser.email || '',
+        busyDays: [],
+        qrImage: ''
+      });
+      finalizeSwitchToApprovedRoom(localRoom, targetCode, showNotice);
+      return true;
+    }
+
+    if (showNotice) {
+      showToast((res && res.error) || `Không tìm thấy mã phòng "${targetCode}". Hãy nhờ chủ phòng mở "Mời QR" trước.`, 'error');
+    }
     return false;
-  }
-
-  // Switch active room to targetCode
-  state = normalizeRoomState(rooms[targetCode], currentUser);
-  currentUser.roomCode = targetCode;
-  const myPhone = normalizePhone(currentUser.phone);
-  const myId = currentUser.id || myPhone;
-  const acc = accounts.find(a => (currentUser.id && a.id === currentUser.id) || normalizePhone(a.phone) === myPhone);
-  if (acc) {
-    acc.roomCode = targetCode;
-    saveAccounts(accounts);
-  }
-  saveSession(currentUser);
-  syncUserRoomCodeToCloud(currentUser);
-
-  const exists = state.members.find(
-    m => (m.userId && m.userId === myId) || (myPhone && normalizePhone(m.phone) === myPhone)
-  );
-  if (exists) {
-    if (exists.name !== currentUser.name) exists.name = currentUser.name;
-    saveState();
-    applyTheme();
-    renderAll();
-    if (showNotice) showToast(`${currentUser.name} đã có mặt trong nhóm ${state.roomName} (${targetCode})!`, 'dark');
-    return true;
-  }
-
-  state.members.push({
-    id: generateUid('m'),
-    userId: myId,
-    name: currentUser.name,
-    phone: currentUser.phone,
-    email: currentUser.email || '',
-    busyDays: [],
-    qrImage: ''
   });
-  if (typeof syncScheduleAfterChange === 'function') {
-    syncScheduleAfterChange();
-  }
-  logHistory(`${currentUser.name} (${currentUser.phone}) đã tham gia phòng qua mã mời ${targetCode}.`);
-  saveState();
-  applyTheme();
-  renderAll();
-  showToast(`Chào mừng ${currentUser.name} đã gia nhập ${state.roomName}!`, 'success');
-  return true;
 }
 
 function initAuthEvents() {
@@ -496,7 +610,7 @@ function initAuthEvents() {
     try {
       const cloudRes = await callCloudAuthApi({ event: 'login_user', phone, password: pass });
       if (cloudRes && cloudRes.ok && cloudRes.user) {
-        loggedUser = cloudRes.user;
+        loggedUser = { ...cloudRes.user, sessionToken: cloudRes.sessionToken || '' };
         // Đồng bộ cache cục bộ để máy này có thể đăng nhập nhanh kể cả khi mất mạng tạm thời
         const localIdx = accounts.findIndex(a => normalizePhone(a.phone) === phone);
         const salt = generateSalt(16);
@@ -515,11 +629,19 @@ function initAuthEvents() {
         else accounts.push(cachedAcc);
         saveAccounts(accounts);
       } else if (cloudRes && cloudRes.code === 'wrong_password') {
-        showToast('Sai số điện thoại hoặc mật khẩu.', 'error');
+        showToast(cloudRes.error || 'Sai số điện thoại hoặc mật khẩu.', 'error');
         if (typeof triggerShake === 'function') triggerShake(document.querySelector('#authScreen .auth-card'));
         return;
+      } else if (cloudRes && cloudRes.offline && !cloudRes.unconfigured) {
+        showToast(cloudRes.error || 'Không thể kết nối máy chủ để đăng nhập. Vui lòng kiểm tra mạng và thử lại.', 'error');
+        if (typeof triggerShake === 'function') triggerShake(document.querySelector('#authScreen .auth-card'));
+        return;
+      } else if (cloudRes && !cloudRes.unconfigured && cloudRes.code !== 'not_found') {
+        // Máy chủ đang lỗi: cho vào bằng mật khẩu lưu trên máy thì không có phiên đăng nhập, mọi thứ ghi sau đó không được lưu lên máy chủ
+        showToast(`Máy chủ đang gặp sự cố nên chưa đăng nhập được, không phải do sai mật khẩu. Vui lòng thử lại sau ít phút.${cloudRes.error ? ` (${cloudRes.error})` : ''}`, 'error');
+        return;
       } else {
-        // Fallback cục bộ khi mất mạng hoặc tài khoản cũ tạo trước khi bật Google Sheet Users
+        // Fallback cục bộ chỉ khi chưa cấu hình máy chủ hoặc tài khoản cũ chưa lên Sheet
         const found = accounts.find(a => normalizePhone(a.phone) === phone);
         const ok = found ? await verifyAccountPassword(found, pass) : false;
         if (!ok) {
@@ -541,7 +663,8 @@ function initAuthEvents() {
         };
         // Tự động sao lưu tài khoản cũ lên Google Sheet Users nếu đang có mạng
         if (cloudRes && !cloudRes.offline && found.passwordHash && found.passwordSalt) {
-          callCloudAuthApi({
+          // Phải chờ kết quả để nhận phiên đăng nhập, nếu không thì lần dùng này không đồng bộ được
+          const backup = await callCloudAuthApi({
             event: 'register_user',
             upsertIfMissing: true,
             id: found.id,
@@ -553,6 +676,14 @@ function initAuthEvents() {
             passwordHash: found.passwordHash,
             passwordSalt: found.passwordSalt
           });
+          if (backup && backup.ok && backup.sessionToken) {
+            loggedUser.sessionToken = backup.sessionToken;
+            if (backup.user && backup.user.id && backup.user.id !== found.id) {
+              found.id = backup.user.id;
+              loggedUser.id = backup.user.id;
+              saveAccounts(accounts);
+            }
+          }
         }
       }
 
@@ -563,15 +694,35 @@ function initAuthEvents() {
         name: loggedUser.name,
         email: loggedUser.email || '',
         emailVerified: !!loggedUser.emailVerified,
-        roomCode: loggedUser.roomCode || ''
+        roomCode: loggedUser.roomCode || '',
+        sessionToken: loggedUser.sessionToken || ''
       };
       saveSession(currentUser);
 
-      // Nếu tài khoản đã có mã phòng trên Google Sheet -> kéo dữ liệu phòng mới nhất về máy trước khi hiển thị
+      // Nếu tài khoản đã có mã phòng -> ưu tiên đẩy và gộp dữ liệu chờ đồng bộ trên máy trước khi kéo bản mới nhất về
       if (currentUser.roomCode) {
-        const cloudRoom = await fetchRoomFromCloud(currentUser.roomCode);
-        if (cloudRoom && typeof applyCloudRoomToLocal === 'function') {
-          applyCloudRoomToLocal(cloudRoom, { preserveUiState: false });
+        const roomsMap = typeof loadRoomsMap === 'function' ? loadRoomsMap() : {};
+        const localRoom = roomsMap[currentUser.roomCode];
+        if (localRoom) {
+          state = localRoom;
+          // Nạp đúng thay đổi chờ gửi của NGƯỜI VỪA ĐĂNG NHẬP, không dùng của người trước trên cùng điện thoại
+          if (typeof reloadPendingSyncBuffersForScope === 'function') reloadPendingSyncBuffersForScope();
+        }
+        const hasPending = typeof hasPendingCloudSync === 'function' && hasPendingCloudSync();
+        if (hasPending && localRoom && typeof flushCloudRoomSync === 'function') {
+          await flushCloudRoomSync();
+        } else {
+          const roomRes = await fetchRoomFromCloud(currentUser.roomCode, 0, { returnMeta: true });
+          const roomGone = !!roomRes && (roomRes.code === 'not_member' || roomRes.code === 'room_not_found');
+          if (roomRes && roomRes.ok && roomRes.room) {
+            applyCloudRoomToLocal(roomRes.room, { preserveUiState: false });
+          } else if (!localRoom && !roomGone) {
+            // Máy này chưa có bản lưu của phòng: dừng lại, KHÔNG để loadStateForUser tạo phòng trống
+            currentUser = null;
+            saveSession(null);
+            showToast('Đúng mật khẩu nhưng chưa tải được dữ liệu phòng. Hãy kiểm tra mạng rồi bấm Đăng nhập lại.', 'error');
+            return;
+          }
         }
       }
 
@@ -666,19 +817,26 @@ function initAuthEvents() {
         passwordHash,
         passwordSalt: salt
       });
-      if (cloudReg && !cloudReg.ok && !cloudReg.offline) {
-        showToast(cloudReg.error || 'Không thể đăng ký tài khoản trên hệ thống.', 'error');
+      if (cloudReg && !cloudReg.ok && !cloudReg.unconfigured) {
+        showToast(
+          cloudReg.offline
+            ? (cloudReg.error || 'Không thể kết nối máy chủ để tạo tài khoản. Vui lòng kiểm tra mạng và thử lại.')
+            : (cloudReg.error || 'Không thể đăng ký tài khoản trên hệ thống.'),
+          'error'
+        );
         return;
       }
 
-      const acc = { id: userId, phone, passwordHash, passwordSalt: salt, name, email: normalizedEmail, emailVerified, roomCode: '' };
+      // Máy chủ có quyền cấp mã tài khoản khác nếu mã đề nghị đã có người dùng
+      const finalUserId = (cloudReg && cloudReg.ok && cloudReg.user && cloudReg.user.id) || userId;
+      const acc = { id: finalUserId, phone, passwordHash, passwordSalt: salt, name, email: normalizedEmail, emailVerified, roomCode: '' };
       accounts.push(acc);
       if (!saveAccounts(accounts)) {
         accounts.pop();
         return;
       }
       if (typeof lockFeedbackAdmin === 'function') lockFeedbackAdmin(false);
-      currentUser = { id: userId, phone, name, email: normalizedEmail, emailVerified, roomCode: '' };
+      currentUser = { id: finalUserId, phone, name, email: normalizedEmail, emailVerified, roomCode: '', sessionToken: (cloudReg && cloudReg.sessionToken) || '' };
       saveSession(currentUser);
       verifiedRegEmail = '';
       e.target.reset();
@@ -736,7 +894,7 @@ function initAuthEvents() {
       if (cloudFind && cloudFind.ok && cloudFind.user) {
         found = cloudFind.user;
         if (!accounts.some(a => normalizePhone(a.phone) === normalizePhone(found.phone))) {
-          accounts.push({ id: found.id, name: found.name, phone: found.phone, email: found.email || '', roomCode: '' });
+          accounts.push({ id: found.id, name: found.maskedName || found.name || 'Thành viên', phone: found.phone, email: found.email || '', roomCode: '' });
           saveAccounts(accounts);
         }
       }
@@ -745,7 +903,8 @@ function initAuthEvents() {
       showToast(isEmailInput ? 'Không tìm thấy tài khoản với Gmail này.' : 'Không tìm thấy tài khoản với số điện thoại này.', 'error');
       return;
     }
-    if (!found.email) {
+    const accountHasEmail = !!(found.email || found.hasEmail);
+    if (!accountHasEmail) {
       showToast('Tài khoản này chưa gắn Email nên không hỗ trợ khôi phục tự động (không dùng Mã phòng chung để tránh bị chiếm tài khoản).', 'error');
       return;
     }
@@ -762,7 +921,8 @@ function initAuthEvents() {
       btn.textContent = 'Đang gửi mã OTP...';
       const resp = await callEmailOtpApi({
         event: 'send_email_otp',
-        email: found.email,
+        email: found.email || '',
+        resetPhone: found.phone,
         name: found.name || 'bạn',
         purpose: 'Khôi phục mật khẩu RoomMate Hub'
       });
@@ -806,13 +966,6 @@ function initAuthEvents() {
         if (typeof triggerShake === 'function') triggerShake(document.getElementById('forgotOtpInput'));
         return;
       }
-      const resp = await callEmailOtpApi({ event: 'verify_email_otp', email: acc.email, code: verifyVal });
-      if (!resp.ok || !resp.verified) {
-        showToast(resp.error || 'Mã OTP không đúng hoặc đã hết hạn.', 'error');
-        if (typeof triggerShake === 'function') triggerShake(document.getElementById('forgotOtpInput'));
-        return;
-      }
-      pendingResetOtpVerified = true;
     } else if (!pendingResetNeedsOtp) {
       const matchEmail = acc.email && verifyVal.toLowerCase() === acc.email.trim().toLowerCase();
       if (!matchEmail) {
@@ -822,16 +975,26 @@ function initAuthEvents() {
       }
     }
     const salt = generateSalt(16);
-    acc.passwordSalt = salt;
-    acc.passwordHash = await hashSecretAsync(newPass, salt);
-    delete acc.password;
-    saveAccounts(accounts);
-    await callCloudAuthApi({
+    const newHash = await hashSecretAsync(newPass, salt);
+    const resetResp = await callCloudAuthApi({
       event: 'reset_user_password',
       phone: acc.phone,
-      passwordHash: acc.passwordHash,
+      otpCode: verifyVal,
+      passwordHash: newHash,
       passwordSalt: salt
     });
+    if (!resetResp || !resetResp.ok) {
+      const errMsg = resetResp && resetResp.offline
+        ? 'Cần có kết nối mạng để xác thực mã OTP Gmail trên máy chủ trước khi đặt lại mật khẩu.'
+        : ((resetResp && resetResp.error) || 'Mã OTP Gmail không hợp lệ hoặc đã hết hạn.');
+      showToast(errMsg, 'error');
+      if (typeof triggerShake === 'function') triggerShake(document.getElementById('forgotOtpInput'));
+      return;
+    }
+    acc.passwordSalt = salt;
+    acc.passwordHash = newHash;
+    delete acc.password;
+    saveAccounts(accounts);
     pendingResetPhone = null;
     pendingResetNeedsOtp = false;
     pendingResetOtpVerified = false;
@@ -840,12 +1003,112 @@ function initAuthEvents() {
     showToast('Đặt lại mật khẩu thành công! Bạn có thể đăng nhập lại.', 'success');
   };
 
-  const doLogout = () => {
+  let isLoggingOut = false;
+  const doLogout = async () => {
+    if (isLoggingOut) return;
+    if (!window.confirm('Bạn có chắc muốn đăng xuất khỏi tài khoản hiện tại?')) return;
+    isLoggingOut = true;
+    try {
+      const me = currentUser;
+      if (hasPendingCloudSync()) showToast('Đang gửi nốt thay đổi trước khi đăng xuất...', 'dark');
+      const allSent = await flushPendingBeforeLeave(5000);
+      if (currentUser !== me) return;
+      if (!allSent && !window.confirm('Còn thay đổi chưa gửi được lên máy chủ. Nếu đăng xuất bây giờ, thay đổi vẫn nằm trên máy này và sẽ gửi khi bạn đăng nhập lại ở đây. Vẫn đăng xuất?')) {
+        scheduleCloudRoomSync();
+        return;
+      }
+    } finally {
+      isLoggingOut = false;
+    }
     currentUser = null;
     saveSession(null);
+    if (typeof stopCloudRoomAutoSync === 'function') stopCloudRoomAutoSync();
+    if (typeof reloadPendingSyncBuffersForScope === 'function') reloadPendingSyncBuffersForScope();
     if (typeof resetAIChatBox === 'function') resetAIChatBox();
     showAuthScreen('login');
   };
   document.getElementById('logoutBtnDesktop').onclick = doLogout;
   document.getElementById('logoutBtnMobile').onclick = doLogout;
+}
+
+
+function handleRemovedFromRoom(reasonMsg) {
+  if (!currentUser) return;
+  if (typeof stopCloudRoomAutoSync === 'function') stopCloudRoomAutoSync();
+  if (typeof discardPendingForCurrentScope === 'function') discardPendingForCurrentScope();
+  const oldCode = currentUser.roomCode || '';
+  if (oldCode && typeof loadRoomsMap === 'function' && typeof saveRoomsMap === 'function') {
+    const roomsMap = loadRoomsMap();
+    if (roomsMap[oldCode]) {
+      delete roomsMap[oldCode];
+      saveRoomsMap(roomsMap);
+    }
+  }
+  currentUser.roomCode = '';
+  saveSession(currentUser);
+  const myPhone = normalizePhone(currentUser.phone);
+  const acc = accounts.find(a => (currentUser.id && a.id === currentUser.id) || normalizePhone(a.phone) === myPhone);
+  if (acc && acc.roomCode === oldCode) {
+    acc.roomCode = '';
+    saveAccounts(accounts);
+  }
+  if (typeof showToast === 'function') {
+    showToast(reasonMsg || 'Bạn đã được xóa khỏi phòng này.', 'error');
+  }
+  const newCode = generateRoomCode();
+  currentUser.roomCode = newCode;
+  saveSession(currentUser);
+  state = createDefaultState(currentUser, newCode);
+  saveState();
+  if (typeof renderAll === 'function') renderAll();
+}
+
+function renderPendingJoinStatusBanner() {
+  const host = document.getElementById('pendingJoinStatusBanner');
+  if (!host) return;
+  const pendingCode = currentUser && currentUser.pendingJoinRoomCode ? String(currentUser.pendingJoinRoomCode).trim().toUpperCase() : '';
+  if (!pendingCode) {
+    host.classList.add('hidden');
+    host.innerHTML = '';
+    return;
+  }
+  host.classList.remove('hidden');
+  host.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 shadow-sm">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="w-8 h-8 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+          <i data-lucide="clock-4" class="w-4 h-4"></i>
+        </span>
+        <div class="min-w-0">
+          <p class="text-xs font-bold">Đang chờ duyệt vào phòng <span class="font-mono">${escapeHtml(pendingCode)}</span></p>
+          <p class="text-[11px] text-amber-800">Yêu cầu đã gửi tới Chủ phòng / Phó phòng. Bạn sẽ tự động vào phòng ngay khi được duyệt.</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button type="button" id="checkPendingJoinNowBtn" class="min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition">Kiểm tra lại</button>
+        <button type="button" id="cancelPendingJoinBannerBtn" class="min-h-[36px] px-2.5 py-1.5 rounded-xl border border-amber-300 text-amber-800 text-xs font-semibold hover:bg-amber-100 transition">Ẩn</button>
+      </div>
+    </div>
+  `;
+  if (window.lucide) lucide.createIcons();
+  const chkBtn = document.getElementById('checkPendingJoinNowBtn');
+  if (chkBtn) {
+    chkBtn.onclick = async () => {
+      chkBtn.disabled = true;
+      chkBtn.textContent = 'Đang kiểm tra...';
+      const ok = typeof checkPendingJoinApproval === 'function' ? await checkPendingJoinApproval() : false;
+      chkBtn.disabled = false;
+      chkBtn.textContent = 'Kiểm tra lại';
+      if (!ok) showToast(`Phòng ${pendingCode} vẫn đang chờ Chủ/Phó phòng duyệt.`, 'dark');
+      else renderPendingJoinStatusBanner();
+    };
+  }
+  const cancelBtn = document.getElementById('cancelPendingJoinBannerBtn');
+  if (cancelBtn) {
+    cancelBtn.onclick = () => {
+      delete currentUser.pendingJoinRoomCode;
+      saveSession(currentUser);
+      renderPendingJoinStatusBanner();
+    };
+  }
 }

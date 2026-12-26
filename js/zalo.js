@@ -33,7 +33,12 @@ async function sendWebhookPayload(payload, successMsg) {
     return false;
   }
   const secret = getActiveAppsScriptSecret();
-  const bodyObj = secret ? { ...payload, secret } : payload;
+  const sessionToken = (typeof currentUser !== 'undefined' && currentUser && currentUser.sessionToken)
+    ? String(currentUser.sessionToken)
+    : '';
+  const bodyObj = { ...payload };
+  if (secret) bodyObj.secret = secret;
+  if (sessionToken && !bodyObj.sessionToken) bodyObj.sessionToken = sessionToken;
 
   try {
     const res = await fetch(endpoint, {
@@ -51,20 +56,38 @@ async function sendWebhookPayload(payload, successMsg) {
     } catch (_) {
       data = null;
     }
-    if (data && data.ok === false) {
+    if (!data || typeof data !== 'object') {
+      showToast('Máy chủ trả về phản hồi không đọc được nên chưa chắc đã gửi. Hãy kiểm tra lại quyền triển khai Web App.', 'error');
+      return false;
+    }
+    if (data.ok === false) {
       showToast(data.error || 'Google Apps Script từ chối yêu cầu (sai mã bảo mật hoặc chưa cấu hình).', 'error');
       return false;
     }
-    if (successMsg) showToast(successMsg, 'success');
-    return true;
+    const doneMsg = typeof successMsg === 'function' ? successMsg(data) : successMsg;
+    if (doneMsg) showToast(doneMsg, 'success');
+    return data;
   } catch (e) {
     showToast('Không thể kết nối tới Google Apps Script (kiểm tra mạng hoặc quyền triển khai Web App).', 'error');
     return false;
   }
 }
 
-async function triggerWebhook(item) {
+// Đánh dấu "Đã nhắc" theo mã việc, vì `state` có thể vừa được thay bằng bản mới từ máy chủ trong lúc chờ gửi email
+function markDutyReminded(items) {
+  const ids = new Set((items || []).map(x => String((x && x.id) || '')));
+  (state.schedule || []).forEach(s => {
+    if (s && ids.has(String(s.id))) s.reminded = true;
+  });
+}
+
+async function triggerWebhook(item, alreadySynced = false) {
   const m = getMember(item.memberId);
+  if (!m.email) {
+    showToast(`${m.name} chưa nhập Gmail trong mục Thành viên nên chưa gửi được Email nhắc.`, 'error');
+    return false;
+  }
+  if (!alreadySynced) await ensureSyncedForEmail();
   const ok = await sendWebhookPayload({
     event: 'duty_reminder',
     roomCode: state.roomCode,
@@ -77,7 +100,7 @@ async function triggerWebhook(item) {
     message: buildIndividualDutyMessage(item)
   }, `Đã gửi nhắc trực nhật qua Bot cho ${m.name}!`);
   if (ok) {
-    item.reminded = true;
+    markDutyReminded(item._refs || [item]);
     logHistory(`Đã gửi Bot (Webhook) nhắc trực nhật cho ${m.name} (${fmtDateVN(item.date)}).`);
     saveState();
     renderAll();
@@ -135,7 +158,6 @@ async function buildGmailBotSyncData() {
   const ai = computeAIAnalysis();
   const curM = monthKey(0);
   const dueDay = Number(state.paymentDueDay || 5);
-  const memberStats = computeMemberStats(curM);
 
   const qrByMemberId = {};
   const membersQr = [];
@@ -168,10 +190,9 @@ async function buildGmailBotSyncData() {
     email: m.email || ''
   }));
 
-  const debts = ai.unpaidList.map(x => {
-    const unpaidItems = memberStats[x.member.id]?.unpaidItems || [];
+  const debts = computeEmailDebtList().map(x => {
     const byPayer = {};
-    unpaidItems.forEach(it => {
+    x.items.forEach(it => {
       const pid = it.payerId || 'owner';
       if (!byPayer[pid]) {
         const payer = getMember(it.payerId);
@@ -203,8 +224,18 @@ async function buildGmailBotSyncData() {
   return { ai, curM, dueDay, scheduleRows, membersRows, membersQr, debts, noteItems };
 }
 
+// Máy chủ tính Email từ dữ liệu phòng đã lưu: còn thay đổi chưa gửi được thì dừng lại, tránh nhắc sai số tiền
+async function stopIfNotSyncedForEmail() {
+  if (await ensureSyncedForEmail()) return false;
+  showToast('Thay đổi trên máy này chưa lưu xong lên máy chủ nên chưa thể gửi. Hãy kiểm tra mạng (hoặc đăng nhập lại) rồi bấm lại.', 'error');
+  return true;
+}
+
 async function syncScheduleToBot() {
+  if (await stopIfNotSyncedForEmail()) return false;
   const d = await buildGmailBotSyncData();
+  // Vừa tạo lịch trực mới ở bước trên thì gửi nốt để máy chủ có đúng lịch đó
+  if (await stopIfNotSyncedForEmail()) return false;
   const ok = await sendWebhookPayload({
     event: 'sync_all',
     roomCode: state.roomCode,
@@ -228,13 +259,37 @@ async function syncScheduleToBot() {
   return ok;
 }
 
+// Trả về false nếu lỗi, hoặc { sent, failed, skippedQuota, ... } là số thư máy chủ đã gửi thật
 async function sendMonthlyReportToBot(skipConfirm = false) {
+  if (await stopIfNotSyncedForEmail()) return false;
   const d = await buildGmailBotSyncData();
+  const debtsWithEmail = d.debts.filter(x => x && x.memberEmail && x.memberEmail.includes('@'));
+  const debtsNoEmail = d.debts.filter(x => !x || !x.memberEmail || !x.memberEmail.includes('@'));
   if (!skipConfirm && d.debts.length > 0) {
-    if (!window.confirm(`Xác nhận gửi Email nhắc đóng tiền kèm QR tới ${d.debts.length} thành viên chưa đóng đủ?`)) {
+    if (debtsWithEmail.length === 0) {
+      showToast(`Chưa thành viên nợ nào cập nhật Gmail (${debtsNoEmail.map(x => x.memberName).join(', ')}). Hãy nhắc họ nhập Gmail trong mục Thành viên.`, 'error');
+      return false;
+    }
+    const skipNote = debtsNoEmail.length ? ` (bỏ qua ${debtsNoEmail.length} bạn chưa có Gmail: ${debtsNoEmail.map(x => x.memberName).join(', ')})` : '';
+    if (!window.confirm(`Xác nhận gửi Email nhắc đóng tiền kèm QR tới ${debtsWithEmail.length} bạn có Gmail${skipNote}?`)) {
       return false;
     }
   }
+  // Báo theo số thư máy chủ đã gửi thật. Code.gs bản cũ không trả về số này thì dùng số tính trên máy.
+  const sentOf = res => (res && Number.isFinite(res.sent) ? res.sent : debtsWithEmail.length);
+  const successMsg = res => {
+    const sent = sentOf(res);
+    if (!sent) {
+      return d.debts.length
+        ? 'Đã cập nhật dữ liệu (chưa gửi Email vì các bạn nợ chưa có Gmail).'
+        : 'Cả phòng đã đóng đủ hoặc đang chờ duyệt, đã cập nhật dữ liệu!';
+    }
+    const notes = [];
+    if (debtsNoEmail.length) notes.push(`bỏ qua ${debtsNoEmail.length} bạn chưa có Gmail: ${debtsNoEmail.map(x => x.memberName).join(', ')}`);
+    if (res.skippedQuota) notes.push(`${res.skippedQuota} bạn chưa gửi được vì hết hạn mức Gmail hôm nay`);
+    if (res.failed) notes.push(`${res.failed} bạn gửi lỗi, hãy kiểm tra lại Gmail`);
+    return `Đã gửi Email nhắc đóng tiền kèm QR cho ${sent} bạn!${notes.length ? ` (${notes.join('; ')})` : ''}`;
+  };
   const ok = await sendWebhookPayload({
     event: 'monthly_fund_report',
     roomCode: state.roomCode,
@@ -248,9 +303,9 @@ async function sendMonthlyReportToBot(skipConfirm = false) {
     membersQr: d.membersQr,
     debts: d.debts,
     noteItems: d.noteItems
-  }, d.debts.length ? `Đã gửi Email nhắc đóng tiền kèm mã QR cho ${d.debts.length} bạn!` : 'Cả phòng đã đóng đủ, đã cập nhật dữ liệu lên Google Sheet!');
-  if (ok) {
-    logHistory(`Đã gửi Email nhắc đóng tiền kèm mã QR tháng ${d.curM} (hạn ngày ${d.dueDay}).`);
+  }, successMsg);
+  if (ok && sentOf(ok) > 0) {
+    logHistory(`Đã gửi Email nhắc đóng tiền kèm mã QR tháng ${d.curM} (hạn ngày ${d.dueDay}) cho ${sentOf(ok)} bạn.`);
     saveState();
     renderStatsHistory();
   }
@@ -259,31 +314,68 @@ async function sendMonthlyReportToBot(skipConfirm = false) {
 
 async function sendTodayDutyToBot(skipConfirm = false) {
   if (typeof ensureChoreScheduleFresh === 'function') ensureChoreScheduleFresh(false);
-  const todayItem = state.schedule.find(s => s.date === isoDate(0)) || state.schedule[0];
-  if (!todayItem) {
-    showToast('Chưa có lịch trực nhật nào để gửi nhắc.', 'error');
+  const todayIso = isoDate(0);
+  const allToday = state.schedule.filter(s => s.date === todayIso);
+  let todayItems = allToday.filter(s => !s.done);
+  if (!todayItems.length && allToday.length) {
+    showToast('Các việc trực nhật hôm nay đều đã hoàn thành rồi!', 'dark');
     return false;
   }
-  const m = getMember(todayItem.memberId);
-  if (!m.email) {
-    showToast(`${m.name} chưa nhập Gmail trong mục Thành viên.`, 'error');
+  if (!todayItems.length) {
+    const nextUndone = state.schedule.find(s => !s.done);
+    if (nextUndone) todayItems = [nextUndone];
+  }
+  if (!todayItems.length) {
+    showToast('Chưa có lịch trực nhật nào chưa xong để gửi nhắc.', 'error');
+    return false;
+  }
+  const grouped = [];
+  const byMid = {};
+  todayItems.forEach(item => {
+    const key = item.memberId || '';
+    if (!byMid[key]) {
+      byMid[key] = Object.assign({}, item, { taskNames: [item.taskName], _refs: [item] });
+      grouped.push(byMid[key]);
+    } else {
+      if (item.taskName && !byMid[key].taskNames.includes(item.taskName)) {
+        byMid[key].taskNames.push(item.taskName);
+      }
+      byMid[key]._refs.push(item);
+    }
+  });
+  const sendable = grouped.filter(g => {
+    const m = getMember(g.memberId);
+    return m && m.email;
+  });
+  if (!sendable.length) {
+    const firstM = getMember(grouped[0].memberId);
+    showToast(`${firstM.name} chưa nhập Gmail trong mục Thành viên.`, 'error');
     return false;
   }
   if (!skipConfirm) {
-    if (!window.confirm(`Gửi Email nhắc trực nhật ngày ${fmtDateVN(todayItem.date)} cho ${m.name} (${m.email})?`)) {
+    const summary = sendable.map(g => `${getMember(g.memberId).name} (${g.taskNames.join(', ')})`).join('; ');
+    if (!window.confirm(`Gửi Email nhắc trực nhật ngày ${fmtDateVN(sendable[0].date)} cho: ${summary}?`)) {
       return false;
     }
   }
-  return await triggerWebhook(todayItem);
+  await ensureSyncedForEmail();
+  // Trả về tên những người đã gửi được thật, để chatbot báo đúng
+  const sentNames = [];
+  for (const g of sendable) {
+    const name = getMember(g.memberId).name;
+    const ok = await triggerWebhook(Object.assign({}, g, { taskName: g.taskNames.join(', ') }), true);
+    if (ok) sentNames.push(name);
+  }
+  return sentNames.length ? sentNames : false;
 }
 
 function renderZaloSection() {
   if (typeof ensureChoreScheduleFresh === 'function') ensureChoreScheduleFresh(false);
   const todayIso = isoDate(0);
   const tomorrowIso = isoDate(1);
-  const todayItem = state.schedule.find(s => s.date === todayIso);
-  const tomorrowItem = state.schedule.find(s => s.date === tomorrowIso);
-  const upcoming = [todayItem, tomorrowItem].filter(Boolean);
+  const todayItems = state.schedule.filter(s => s.date === todayIso);
+  const tomorrowItems = state.schedule.filter(s => s.date === tomorrowIso);
+  const upcoming = [...todayItems, ...tomorrowItems].filter(Boolean);
 
   const remindWrap = document.getElementById('directRemindCards');
   if (!upcoming.length) {
@@ -374,14 +466,15 @@ function renderZaloSection() {
     }
   }
   renderZaloPreview();
+  if (window.lucide) lucide.createIcons();
 }
 
 function renderZaloPreview() {
   const type = document.getElementById('zaloTemplateType').value;
   const tone = document.getElementById('zaloTone').value;
   const ai = computeAIAnalysis();
-  const todayItem = state.schedule.find(s => s.date === isoDate(0)) || state.schedule[0];
-  const nextItem = state.schedule.find(s => s.date === isoDate(1));
+  const todayItems = state.schedule.filter(s => s.date === isoDate(0));
+  const nextItems = state.schedule.filter(s => s.date === isoDate(1));
   const lines = [];
 
   if (tone === 'friendly') lines.push(`📢 CẬP NHẬT ${state.roomName.toUpperCase()} (${fmtDateVN(isoDate(0))})`);
@@ -399,8 +492,9 @@ function renderZaloPreview() {
   }
   if (type === 'all' || type === 'chore') {
     lines.push('');
-    if (todayItem) lines.push(`🧹 Trực nhật hôm nay: ${getMember(todayItem.memberId).name} (${todayItem.taskName})`);
-    if (nextItem) lines.push(`📅 Ngày mai: ${getMember(nextItem.memberId).name} (${nextItem.taskName})`);
+    const fmtDutyList = arr => arr.map(it => `${getMember(it.memberId).name} (${it.taskName})`).join(', ');
+    if (todayItems.length) lines.push(`🧹 Trực nhật hôm nay: ${fmtDutyList(todayItems)}`);
+    if (nextItems.length) lines.push(`📅 Ngày mai: ${fmtDutyList(nextItems)}`);
   }
   lines.push('', tone === 'friendly' ? 'Cả nhà check trên RoomMate Hub nhé! ❤️' : 'Mong mọi người phối hợp hoàn thành đúng lịch.');
   document.getElementById('zaloMessagePreview').value = lines.join('\n');
@@ -419,8 +513,11 @@ function initZaloEvents() {
 
   document.getElementById('browserNotifyTestBtn').onclick = async () => {
     if (typeof ensureChoreScheduleFresh === 'function') ensureChoreScheduleFresh(false);
-    const todayItem = state.schedule.find(s => s.date === isoDate(0)) || state.schedule[0];
-    const msg = todayItem ? buildIndividualDutyMessage(todayItem) : 'Hôm nay đến lượt trực nhật phòng!';
+    const todayItems = state.schedule.filter(s => s.date === isoDate(0));
+    const notifyList = todayItems.length ? todayItems : (state.schedule[0] ? [state.schedule[0]] : []);
+    const msg = notifyList.length
+      ? notifyList.map(it => `${getMember(it.memberId).name}: ${it.taskName}`).join(' | ')
+      : 'Hôm nay đến lượt trực nhật phòng!';
     if (!('Notification' in window)) {
       showToast('Trình duyệt không hỗ trợ thông báo đẩy.', 'error');
       return;

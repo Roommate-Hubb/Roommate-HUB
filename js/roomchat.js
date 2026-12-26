@@ -15,6 +15,10 @@ function getRoomChatMessages() {
   return state.roomChatMessages;
 }
 
+const RC_WELCOME_TEXT =
+  'Chào cả phòng! Mình là **@RoomMateBot** — trợ lý AI của phòng trọ.\n' +
+  'Mọi người có thể bấm các nút **Báo tiền đóng** / **Báo trực nhật** ở thanh trên, hoặc gõ **@RoomMateBot** (hoặc **@Bot**) kèm câu hỏi (VD: @RoomMateBot ai chưa đóng tiền?, @RoomMateBot hôm nay ai trực nhật?, @RoomMateBot ghi note mua nước 20k).';
+
 function createDefaultRoomChatMessages() {
   return [
     {
@@ -25,9 +29,7 @@ function createDefaultRoomChatMessages() {
       createdAt: new Date().toISOString(),
       timeLabel: formatTimeNow(),
       dateIso: isoDate(0),
-      html:
-        'Chào cả phòng! Mình là <b>@RoomMateBot</b> — trợ lý AI của phòng trọ.<br>' +
-        'Mọi người có thể bấm các nút <b>Báo tiền đóng</b> / <b>Báo trực nhật</b> ở thanh trên, hoặc gõ <b>@RoomMateBot</b> kèm câu hỏi (VD: <i>@RoomMateBot ai chưa đóng tiền?</i>, <i>@RoomMateBot hôm nay ai trực nhật?</i>, <i>@RoomMateBot ghi note mua nước 20k</i>).'
+      text: RC_WELCOME_TEXT
     }
   ];
 }
@@ -94,6 +96,11 @@ function buildChoresReportSnapshot() {
 
 function pushRoomChatMessage(msg) {
   const list = getRoomChatMessages();
+  if (msg && typeof msg === 'object' && typeof getServerNowMs === 'function') {
+    msg.createdAt = new Date(getServerNowMs()).toISOString();
+  }
+  // Máy chủ sẽ ghi lại tên này theo phiên đăng nhập, ở đây chỉ để hiện ngay trên máy
+  if (msg && msg.isBot && currentUser) msg.byName = currentUser.name;
   list.push(msg);
   if (list.length > 120) {
     state.roomChatMessages = list.slice(list.length - 120);
@@ -160,30 +167,60 @@ function postChoresReportToChat(triggeredByBot = false) {
   }
 }
 
+function htmlToCleanBotText(html) {
+  return String(html || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function pushBotReplyHtml(html) {
+  const cleanText = htmlToCleanBotText(html);
   pushRoomChatMessage({
     id: generateUid('rc_bot'),
     kind: 'bot_text',
     senderName: 'RoomMateBot',
     senderPhone: 'bot',
+    isBot: true,
     createdAt: new Date().toISOString(),
     timeLabel: formatTimeNow(),
     dateIso: isoDate(0),
-    html
+    text: cleanText
   });
 }
 
 async function handleRoomMateBotQuery(rawMessage) {
-  const cleaned = rawMessage.replace(/@RoomMateBot/gi, '').trim();
+  const cleaned = rawMessage.replace(/@(?:RoomMateBot|Bot)\b/gi, '').trim();
   const q = cleaned.toLowerCase();
 
   // 1. Lệnh ghi nhanh Note chi vặt ngay trong chat
-  if (/^(ghi\s+note|thêm\s+note|lưu\s+note|note\s+|mua\s+)/i.test(q)) {
+  // "mua gì ăn tối nay?" là câu hỏi, không phải lệnh ghi note
+  const isShoppingQuestion = /^mua\s/i.test(q) && !/\d/.test(q) && /\?|\s(gì|gi|đâu|nào|sao)(?=\s|$)/i.test(q);
+  if (!isShoppingQuestion && /^(ghi\s+note|thêm\s+note|lưu\s+note|note\s+|mua\s+)/i.test(q)) {
     const noteText = cleaned.replace(/^(ghi|thêm|lưu)\s+note\s*/i, '').replace(/^note\s+/i, '').trim();
     if (typeof parseQuickNote === 'function') {
       const parsed = parseQuickNote(noteText);
-      if (parsed && parsed.error === 'amount_limit') {
-        pushBotReplyHtml(`Số tiền vượt quá giới hạn cho phép (tối đa <b>${fmtVND(MAX_AMOUNT_VND)}</b>). Bạn kiểm tra lại nhé!`);
+      if (parsed && parsed.error) {
+        if (parsed.error === 'amount_limit') {
+          pushBotReplyHtml(`Số tiền vượt quá giới hạn cho phép (tối đa <b>${fmtVND(MAX_AMOUNT_VND)}</b>). Bạn kiểm tra lại nhé!`);
+        } else if (parsed.error === 'multi_person_multi_amount') {
+          pushBotReplyHtml('Mỗi lần chỉ ghi <b>một người và một khoản</b> để tránh gộp nhầm số tiền nhé!');
+        } else if (parsed.error === 'ambiguous_amount') {
+          pushBotReplyHtml(AMBIGUOUS_AMOUNT_MSG);
+        } else if (parsed.error === 'ambiguous_buyer') {
+          const namesTxt = escapeHtml((parsed.names || []).join(', '));
+          pushBotReplyHtml(`Phát hiện nhiều tên (<b>${namesTxt}</b>). Bạn ghi rõ <b>1 người trả tiền</b> để mình lưu chính xác nhé!`);
+        } else {
+          pushBotReplyHtml('Ghi chú chưa hợp lệ, bạn kiểm tra lại nội dung và số tiền nhé!');
+        }
         return;
       }
       if (parsed) {
@@ -220,38 +257,60 @@ async function handleRoomMateBotQuery(rawMessage) {
 
     if (q.includes('trực') || q.includes('truc')) {
       if (typeof ensureChoreScheduleFresh === 'function') ensureChoreScheduleFresh(false);
-      const todayItem = state.schedule.find(s => s.date === isoDate(0)) || state.schedule[0];
-      const targetName = todayItem ? getMember(todayItem.memberId).name : 'người trực hôm nay';
-      if (!window.confirm(`Xác nhận gửi Email nhắc trực nhật hôm nay tới ${targetName}?`)) {
+      const todayDuties = state.schedule.filter(s => s.date === isoDate(0));
+      if (todayDuties.length && todayDuties.every(s => s.done)) {
+        pushBotReplyHtml('Các việc trực nhật hôm nay <b>đã xong hết rồi</b>, không cần gửi Email nhắc nữa nhé!');
+        return;
+      }
+      const dutiesToRemind = todayDuties.length ? todayDuties.filter(s => !s.done) : state.schedule.filter(s => !s.done).slice(0, 1);
+      const namesOf = hasMail => Array.from(new Set(
+        dutiesToRemind.map(s => getMember(s.memberId)).filter(m => !!m.email === hasMail).map(m => m.name)
+      )).join(', ');
+      const targetName = namesOf(true);
+      const skippedName = namesOf(false);
+      const skippedNote = skippedName ? ` (bỏ qua ${skippedName} vì chưa có Gmail)` : '';
+      if (dutiesToRemind.length && !targetName) {
+        pushBotReplyHtml(`<b>${escapeHtml(skippedName)}</b> chưa nhập Gmail trong mục Thành viên nên mình chưa gửi được Email nhắc.`);
+        return;
+      }
+      if (!window.confirm(`Xác nhận gửi Email nhắc trực nhật hôm nay tới ${targetName || 'người trực hôm nay'}${skippedNote}?`)) {
         pushBotReplyHtml('Đã hủy lệnh gửi Email nhắc trực nhật.');
         return;
       }
       const ok = typeof sendTodayDutyToBot === 'function' ? await sendTodayDutyToBot(true) : false;
+      const sentName = Array.isArray(ok) ? ok.join(', ') : targetName;
+      const allSent = !Array.isArray(ok) || targetName.split(', ').every(n => ok.includes(n));
       pushBotReplyHtml(
         ok
-          ? `Đã gửi thành công Email nhắc lịch trực nhật hôm nay cho <b>${escapeHtml(targetName)}</b>.`
-          : 'Không gửi được Email nhắc trực nhật. Hãy kiểm tra lại Gmail của thành viên và cấu hình Apps Script.'
+          ? `Đã gửi thành công Email nhắc lịch trực nhật hôm nay cho <b>${escapeHtml(sentName)}</b>${allSent ? '' : ' (những bạn còn lại chưa gửi được)'}${escapeHtml(skippedNote)}.`
+          : 'Chưa gửi được Email nhắc trực nhật, lý do ghi trong thông báo vừa hiện trên màn hình. Nếu vẫn chưa rõ, hãy kiểm tra Gmail của thành viên và cấu hình Apps Script.'
       );
       return;
     }
 
-    const ai = computeAIAnalysis();
-    const countUnpaid = ai.unpaidList.length;
+    const debtList = computeEmailDebtList();
+    const countUnpaid = debtList.filter(x => x.member.email && String(x.member.email).includes('@')).length;
+    const missingEmailCount = debtList.length - countUnpaid;
     if (!window.confirm(
       countUnpaid
-        ? `Xác nhận gửi Email nhắc đóng tiền kèm QR tới ${countUnpaid} thành viên chưa đóng đủ?`
-        : 'Hiện cả phòng đã đóng đủ. Bạn vẫn muốn đồng bộ báo cáo quỹ lên Google Sheets?'
+        ? `Xác nhận gửi Email nhắc đóng tiền kèm QR tới ${countUnpaid} thành viên có Gmail chưa đóng đủ${missingEmailCount ? ` (${missingEmailCount} bạn chưa gắn Gmail sẽ được bỏ qua)` : ''}?`
+        : 'Hiện không có thành viên chưa đóng nào gắn Gmail. Bạn vẫn muốn đồng bộ báo cáo quỹ lên Google Sheets?'
     )) {
       pushBotReplyHtml('Đã hủy lệnh gửi Email nhắc đóng tiền.');
       return;
     }
     const ok = typeof sendMonthlyReportToBot === 'function' ? await sendMonthlyReportToBot(true) : false;
+    // Dùng số thư máy chủ đã gửi thật, vì có thể hết hạn mức Gmail giữa chừng
+    const sentCount = ok && Number.isFinite(ok.sent) ? ok.sent : countUnpaid;
+    const notSent = ok ? (Number(ok.skippedQuota) || 0) + (Number(ok.failed) || 0) : 0;
     pushBotReplyHtml(
       ok
-        ? (countUnpaid
-            ? `Đã gửi thành công Email nhắc đóng tiền (kèm mã QR) tới <b>${countUnpaid} thành viên</b> chưa đóng đủ.`
-            : 'Cả phòng đã đóng đủ, mình đã đồng bộ báo cáo quỹ lên Google Sheets!')
-        : 'Gửi Email thất bại. Hãy kiểm tra lại URL/Secret của Google Apps Script hoặc kết nối mạng.'
+        ? (sentCount
+            ? `Đã gửi thành công Email nhắc đóng tiền (kèm mã QR) tới <b>${sentCount} thành viên</b> có Gmail${notSent ? `, còn <b>${notSent} bạn</b> chưa gửi được (hết hạn mức Gmail hôm nay hoặc địa chỉ lỗi)` : ''}${missingEmailCount ? ` (bỏ qua ${missingEmailCount} bạn chưa gắn Gmail)` : ''}.`
+            : (debtList.length
+                ? 'Chưa gửi Email nào vì các bạn còn nợ chưa gắn Gmail. Mình đã đồng bộ báo cáo quỹ lên Google Sheets.'
+                : 'Cả phòng đã đóng đủ (hoặc đang chờ duyệt), mình đã đồng bộ báo cáo quỹ lên Google Sheets!'))
+        : 'Chưa gửi được Email, lý do ghi trong thông báo vừa hiện trên màn hình. Nếu vẫn chưa rõ, hãy kiểm tra kết nối mạng và URL/Secret của Google Apps Script.'
     );
     return;
   }
@@ -259,7 +318,7 @@ async function handleRoomMateBotQuery(rawMessage) {
   const getRoomChatHistoryForGemini = () => {
     try {
       return getRoomChatMessages()
-        .filter(m => m && m.type === 'text' && m.text)
+        .filter(m => m && (m.kind === 'text' || m.kind === 'bot_text' || m.type === 'text') && m.text)
         .slice(-4)
         .map(m => ({
           role: m.senderRole === 'bot' ? 'model' : 'user',
@@ -311,7 +370,7 @@ async function handleRoomMateBotQuery(rawMessage) {
   }
 
   // 6. Hỏi về tiền cần đóng / nợ quỹ
-  if (/(đóng tiền|dong tien|nợ|chưa đóng|chua dong|cần đóng|can dong|quỹ|quy|qr)/i.test(q)) {
+  if (/(đóng tiền|dong tien|chưa đóng|chua dong|cần đóng|can dong)/i.test(q) || /(^|[^\p{L}\p{N}])(nợ|quỹ|quy(?!\s*(định|dinh|tắc|tac))|qr)(?![\p{L}\p{N}])/iu.test(q)) {
     postFundReportToChat(true);
     return;
   }
@@ -394,7 +453,7 @@ function renderFundReportCardHtml(msg) {
         <div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100 last:border-0">
           <div class="min-w-0">
             <span class="text-xs font-bold text-slate-900 truncate block">${escapeHtml(u.name)}</span>
-            <span class="text-[11px] text-slate-500">${u.count} khoản chưa thanh toán</span>
+            <span class="text-[11px] text-slate-500">${Number(u.count) || 0} khoản chưa thanh toán</span>
           </div>
           <span class="text-xs font-extrabold text-rose-600 num-tabular shrink-0">${fmtVND(u.owes)}</span>
         </div>
@@ -417,11 +476,11 @@ function renderFundReportCardHtml(msg) {
           </span>
           <div class="min-w-0">
             <p class="text-xs font-extrabold text-slate-900 truncate">Báo cáo tiền cần đóng • ${escapeHtml(d.month)}</p>
-            <p class="text-[11px] text-amber-800 font-medium">Hạn đóng: Ngày ${d.dueDay} hàng tháng</p>
+            <p class="text-[11px] text-amber-800 font-medium">Hạn đóng: Ngày ${Number(d.dueDay) || 5} hàng tháng</p>
           </div>
         </div>
         <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${hasUnpaid ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">
-          ${hasUnpaid ? `${d.unpaid.length} bạn chưa đóng` : 'Đủ 100%'}
+          ${hasUnpaid ? `${d.unpaid.length} bạn chưa đóng` : ((Number(d.grandTotal || d.curTotal || 0) > 0) ? 'Đủ 100%' : 'Chưa có khoản chi')}
         </span>
       </div>
       <div class="p-3.5">
@@ -510,6 +569,14 @@ function renderChoresReportCardHtml(msg) {
   `;
 }
 
+
+function formatSafeBotHtml(rawText) {
+  const escaped = escapeHtml(String(rawText || ''));
+  return escaped
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\n/g, '<br>');
+}
+
 function renderRoomChatMessages(scrollToBottom = false) {
   const box = document.getElementById('roomChatMessages');
   if (!box) return;
@@ -531,6 +598,11 @@ function renderRoomChatMessages(scrollToBottom = false) {
 
     const isBot = msg.kind === 'bot_text' || msg.isBot || msg.senderPhone === 'bot';
     const isMe = !isBot && myPhone && msg.senderPhone && msg.senderPhone === myPhone;
+    // Tên do máy chủ xác nhận: ai đã gọi bot, hoặc tin được gửi bằng tài khoản của người khác
+    const viaText = isBot
+      ? (msg.byName && msg.text !== RC_WELCOME_TEXT ? `${msg.byName} gọi` : '')
+      : (msg.onBehalfOf ? `gửi hộ ${msg.onBehalfOf}` : '');
+    const viaHtml = viaText ? `<span class="text-[10px] text-slate-500">• ${escapeHtml(viaText)}</span>` : '';
 
     if (msg.kind === 'report_fund' || msg.kind === 'report_chores') {
       const cardHtml = msg.kind === 'report_fund' ? renderFundReportCardHtml(msg) : renderChoresReportCardHtml(msg);
@@ -545,6 +617,7 @@ function renderRoomChatMessages(scrollToBottom = false) {
             <div class="flex items-center gap-1.5 mb-1">
               <span class="text-[11px] font-bold text-slate-700">${escapeHtml(msg.senderName)}</span>
               ${isBot ? '<span class="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-100 text-indigo-700">AI</span>' : ''}
+              ${viaHtml}
               <span class="text-[10px] text-slate-400 num-tabular">${escapeHtml(msg.timeLabel || '')}</span>
             </div>
             ${cardHtml}
@@ -564,10 +637,11 @@ function renderRoomChatMessages(scrollToBottom = false) {
             <div class="flex items-center gap-1.5 mb-1">
               <span class="text-[11px] font-bold text-slate-800">RoomMateBot</span>
               <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-indigo-100 text-indigo-700">AI</span>
+              ${viaHtml}
               <span class="text-[10px] text-slate-400 num-tabular">${escapeHtml(msg.timeLabel || '')}</span>
             </div>
             <div class="chat-bubble rc-bubble-bot px-3.5 py-2.5 rounded-2xl rounded-tl-sm text-xs leading-relaxed">
-              ${msg.html || highlightMentionsHtml(msg.text)}
+              ${formatSafeBotHtml(msg.text || String(msg.html || '').replace(/<[^>]*>/g, ''))}
             </div>
           </div>
         </div>
@@ -581,6 +655,7 @@ function renderRoomChatMessages(scrollToBottom = false) {
         <div class="min-w-0 flex flex-col ${isMe ? 'items-end' : 'items-start'} max-w-[84%] sm:max-w-[74%]">
           <div class="flex items-center gap-1.5 mb-1">
             <span class="text-[11px] font-bold text-slate-700">${escapeHtml(isMe ? 'Bạn' : msg.senderName)}</span>
+            ${viaHtml}
             <span class="text-[10px] text-slate-400 num-tabular">${escapeHtml(msg.timeLabel || '')}</span>
           </div>
           <div class="chat-bubble px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed ${
@@ -777,7 +852,7 @@ function sendRoomChatText(rawText) {
     text
   });
 
-  if (/@RoomMateBot\b/i.test(text)) {
+  if (/@(?:RoomMateBot|Bot)\b/i.test(text)) {
     triggerRoomChatBotReply(text);
   }
 }
@@ -870,8 +945,14 @@ function initRoomChatEvents() {
   const clearBtn = document.getElementById('rcClearChatBtn');
   if (clearBtn) {
     clearBtn.onclick = () => {
+      if (!canCurrentUserApproveMembers()) {
+        showToast('Chỉ Chủ phòng hoặc Phó phòng mới xóa được đoạn chat chung.', 'error');
+        return;
+      }
       if (!window.confirm('Xóa lịch sử đoạn chat phòng trọ hiện tại?')) return;
-      state.roomChatMessages = createDefaultRoomChatMessages();
+      state.chatClearedAt = typeof getServerNowMs === 'function' ? getServerNowMs() : Date.now();
+      if (typeof stampRoomMeta === 'function') stampRoomMeta('chatClearedAt');
+      state.roomChatMessages = createDefaultRoomChatMessages().map(m => Object.assign({}, m, { createdAt: new Date(state.chatClearedAt + 1).toISOString() }));
       saveState();
       renderRoomChatMessages(true);
       showToast('Đã làm mới đoạn chat phòng trọ.', 'dark');
