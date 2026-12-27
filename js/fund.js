@@ -603,7 +603,7 @@ function renderFund() {
       const canVerify = canCurrentUserVerifyExpense(exp);
 
       return `
-        <div class="card card-interactive p-4 space-y-3">
+        <div class="card card-interactive p-4 space-y-3" data-fx-key="e:${escapeHtml(exp.id)}">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
@@ -811,7 +811,7 @@ function renderNotes() {
     return;
   }
   listEl.innerHTML = visibleNotes.map(n => `
-    <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition">
+    <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition" data-fx-key="n:${escapeHtml(n.id)}">
       <div class="min-w-0">
         <p class="text-xs font-bold text-slate-900 truncate">${escapeHtml(resolveNoteBuyerName(n))} — ${escapeHtml(n.item)}</p>
         <p class="text-[11px] text-slate-500 mt-0.5">${fmtDateVN(n.date)}${n.raw ? ` • "${escapeHtml(n.raw)}"` : ''}</p>

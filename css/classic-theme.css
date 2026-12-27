@@ -288,21 +288,19 @@ body:not(.dark-mode) .sidebar-shell {
   filter: blur(18px);
   opacity: 0;
   transition: opacity 0.8s ease;
-  animation: rainbowBreathe 12s ease-in-out infinite alternate;
 }
 
 #ambientLayer[data-effect="rainbow"] .ambient-rainbow {
   opacity: 0.92;
+  animation: rainbowBreathe 12s ease-in-out infinite alternate;
 }
 
 @keyframes rainbowBreathe {
   0% {
     transform: translateX(-50%) scale(0.98) translateY(0);
-    filter: blur(18px);
   }
   100% {
     transform: translateX(-50%) scale(1.03) translateY(10px);
-    filter: blur(22px);
   }
 }
 

@@ -313,11 +313,11 @@ async function callEmailOtpApi(payload) {
     });
     const json = await res.json().catch(() => null);
     if (!res.ok || !json) {
-      return { ok: false, configured: true, error: `Máy chủ trả về lỗi (${res.status}).` };
+      return { ok: false, configured: true, noAnswer: true, error: `Máy chủ trả về lỗi (${res.status}).` };
     }
     return { ...json, configured: true };
   } catch (err) {
-    return { ok: false, configured: true, error: 'Không kết nối được Google Apps Script. Hãy kiểm tra URL & quyền triển khai.' };
+    return { ok: false, configured: true, noAnswer: true, error: 'Không kết nối được Google Apps Script. Hãy kiểm tra URL & quyền triển khai.' };
   }
 }
 

@@ -72,6 +72,11 @@
 
   function drawFrame() {
     if (!ctx) return;
+    // Đang mở hộp thoại hoặc ở màn đăng nhập thì mưa / sao đứng yên, để máy dồn sức cho hiệu ứng phía trên
+    if (document.body.style.overflow === 'hidden' || document.body.classList.contains('auth-locked')) {
+      rafId = requestAnimationFrame(drawFrame);
+      return;
+    }
     ctx.clearRect(0, 0, width, height);
     const isDark = document.body.classList.contains('dark-mode');
 

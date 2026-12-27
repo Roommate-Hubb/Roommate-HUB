@@ -26,3 +26,13 @@ Dự án đã được cấu hình sẵn kết nối Google Sheets & Gmail. Bạ
 ## Lưu ý cho chủ dự án (nếu cập nhật `Code.gs`)
 
 Mỗi khi chỉnh sửa `google-apps-script/Code.gs`, dán đè lên Google Apps Script rồi chọn **Deploy → Manage deployments → Edit → Version: New version → Deploy** (quyền **Anyone / Bất kỳ ai**).
+
+---
+
+## Xóa tài khoản người dùng (tab Quản trị Admin)
+
+1. **Làm một lần:** vào Apps Script → **Project Settings → Script Properties**, thêm `ADMIN_USER_IDS` với giá trị là mã tài khoản của bạn. Chưa biết mã thì cứ bấm xóa thử một số bất kỳ, web sẽ báo chưa có quyền và ghi sẵn mã để bạn chép. Nhiều quản trị viên thì ngăn cách bằng dấu phẩy.
+2. Mở tab **Quản trị Admin** → **Xóa tài khoản người dùng** → nhập số điện thoại → **Xóa tài khoản**.
+3. Kiểm tra tên, Gmail, phòng trong hộp hỏi lại rồi bấm **Có, xóa tài khoản**.
+
+Không xóa được khi người đó đang là Chủ phòng của phòng có người khác, hoặc còn khoản chi chưa tất toán.

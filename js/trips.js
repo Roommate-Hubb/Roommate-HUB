@@ -163,7 +163,7 @@ function renderTrips() {
           </div>
           <div class="divide-y divide-slate-100">
             ${trip.expenses.length ? trip.expenses.map(e => `
-              <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition">
+              <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition" data-fx-key="t:${escapeHtml(e.id)}">
                 <div class="min-w-0">
                   <p class="text-xs font-bold text-slate-900 truncate">${escapeHtml(e.title)}</p>
                   <p class="text-[11px] text-slate-500 mt-0.5"><strong>${escapeHtml(e.payer)}</strong> trả • Chia cho: ${escapeHtml(e.participants.join(', '))}</p>

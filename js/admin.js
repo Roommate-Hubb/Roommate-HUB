@@ -508,7 +508,144 @@ function renderAdminDashboard() {
   if (window.lucide) lucide.createIcons();
 }
 
+// ---------- Xóa tài khoản theo SĐT: tra trên máy chủ -> hỏi lại -> mới xóa ----------
+let adminDeleteTarget = null;
+let adminDeleteBusy = false;
+
+function showAdminDeleteNote(message, type = 'error') {
+  const el = document.getElementById('adminDeleteNote');
+  if (!el) return;
+  const tone = type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700';
+  el.className = message ? `p-3 rounded-xl border text-xs leading-relaxed break-words ${tone}` : 'hidden';
+  el.textContent = message || '';
+}
+
+function describeAdminDeleteError(res) {
+  if (!res) return 'Không nhận được phản hồi từ máy chủ. Vui lòng thử lại.';
+  if (res.unconfigured) return 'Web chưa gắn máy chủ (APPS_SCRIPT_URL) nên chưa xóa được tài khoản trên hệ thống.';
+  if (res.code === 'not_admin') {
+    return `Máy chủ chưa nhận bạn là quản trị viên. Vào Apps Script → Project Settings → Script Properties, thêm thuộc tính ADMIN_USER_IDS với giá trị ${res.yourId || (currentUser && currentUser.id) || ''} rồi bấm Save (đã có sẵn thì thêm dấu phẩy và mã này vào cuối).`;
+  }
+  if (/^Unknown event/i.test(String(res.error || ''))) return 'Máy chủ đang chạy Code.gs bản cũ. Hãy dán Code.gs mới vào Apps Script rồi triển khai phiên bản mới.';
+  return res.error || 'Không xóa được tài khoản. Vui lòng thử lại.';
+}
+
+async function lookupAdminDeleteUser(rawPhone) {
+  if (adminDeleteBusy) return;
+  if (!canCurrentUserAccessAdmin()) {
+    showToast('Bạn không có quyền quản trị để thực hiện thao tác này.', 'error');
+    return;
+  }
+  const phone = normalizePhone(rawPhone);
+  if (phone.length < 9 || phone.length > 11) {
+    showAdminDeleteNote('Số điện thoại không hợp lệ (VD: 0912345678).');
+    return;
+  }
+  const btn = document.getElementById('adminDeleteUserBtn');
+  adminDeleteBusy = true;
+  adminDeleteTarget = null;
+  showAdminDeleteNote('');
+  if (btn) { btn.disabled = true; btn.querySelector('span').textContent = 'Đang tìm...'; }
+  try {
+    const res = await callCloudAuthApi({ event: 'admin_delete_user', phone });
+    if (!res || !res.ok || !res.preview || !res.user) {
+      showAdminDeleteNote(describeAdminDeleteError(res));
+      return;
+    }
+    openAdminDeleteConfirm(res);
+  } finally {
+    adminDeleteBusy = false;
+    if (btn) { btn.disabled = false; btn.querySelector('span').textContent = 'Xóa tài khoản'; }
+  }
+}
+
+function openAdminDeleteConfirm(res) {
+  const u = res.user;
+  const room = res.room;
+  adminDeleteTarget = { id: u.id, phone: u.phone, name: u.name || u.phone };
+  const roleText = { owner: 'Chủ phòng', deputy: 'Phó phòng', member: 'Thành viên' };
+  const rows = [
+    ['Tên', u.name || '(không có tên)'],
+    ['Số điện thoại', u.phone],
+    ['Gmail', u.email || '(chưa có)'],
+    ['Phòng', room ? `${room.roomName ? `${room.roomName} · ` : ''}${room.roomCode} · ${roleText[room.role] || 'Thành viên'} · ${room.memberCount} người` : '(không ở phòng nào)']
+  ];
+  document.getElementById('adminDeleteInfo').innerHTML = rows.map(([k, v]) => `
+    <div class="flex gap-3 text-xs">
+      <span class="w-24 shrink-0 text-slate-500">${escapeHtml(k)}</span>
+      <span class="min-w-0 font-semibold text-slate-900 break-words">${escapeHtml(v)}</span>
+    </div>`).join('');
+  const notes = ['Tài khoản bị xóa hẳn, không khôi phục được.', 'Máy đang đăng nhập bằng tài khoản này không xem được dữ liệu mới và không lưu được gì nữa.'];
+  if (room && room.memberCount > 1) notes.push('Người này ra khỏi phòng. Các khoản chi cũ của phòng vẫn giữ nguyên.');
+  notes.push('Sau này họ vẫn đăng ký lại được nếu xác minh Gmail.');
+  document.getElementById('adminDeleteNotes').innerHTML = notes.map(n => `<div>• ${escapeHtml(n)}</div>`).join('');
+  openModal('adminDeleteModal');
+  document.getElementById('adminDeleteCancelBtn').focus();
+}
+
+async function confirmAdminDeleteUser() {
+  const target = adminDeleteTarget;
+  if (!target || adminDeleteBusy) return;
+  // Hộp đang đóng dần sau khi bấm Không xóa thì không nhận bấm nhầm nữa
+  if (document.getElementById('adminDeleteModal').classList.contains('modal-closing')) return;
+  const btn = document.getElementById('adminDeleteConfirmBtn');
+  const cancelBtn = document.getElementById('adminDeleteCancelBtn');
+  adminDeleteBusy = true;
+  btn.disabled = true;
+  cancelBtn.disabled = true;
+  btn.textContent = 'Đang xóa...';
+  try {
+    const res = await callCloudAuthApi({ event: 'admin_delete_user', phone: target.phone, confirmUserId: target.id });
+    adminDeleteTarget = null;
+    closeModal('adminDeleteModal');
+    if (!res || !res.ok || !res.deleted) {
+      showAdminDeleteNote(res && res.offline
+        ? 'Chưa nhận được phản hồi từ máy chủ nên chưa rõ đã xóa hay chưa. Hãy bấm "Xóa tài khoản" lần nữa để kiểm tra: nếu báo không có tài khoản thì đã xóa xong.'
+        : describeAdminDeleteError(res));
+      return;
+    }
+    forgetDeletedUserLocally(target, res);
+    const input = document.getElementById('adminDeletePhone');
+    if (input) input.value = '';
+    const done = `Đã xóa tài khoản ${target.name} (${target.phone}).`;
+    showAdminDeleteNote(done, 'success');
+    showToast(done, 'success');
+    renderAdminDashboard();
+    if (res.roomCode && state && state.roomCode === res.roomCode && typeof pullRoomFromCloudIfNewer === 'function') pullRoomFromCloudIfNewer(true);
+  } finally {
+    adminDeleteBusy = false;
+    btn.disabled = false;
+    cancelBtn.disabled = false;
+    btn.textContent = 'Có, xóa tài khoản';
+  }
+}
+
+// Dọn tài khoản vừa xóa trên máy quản trị viên: danh sách đăng nhập cũ và quyền mở tab Admin
+function forgetDeletedUserLocally(target, res) {
+  const email = String((res.user && res.user.email) || '').trim().toLowerCase();
+  const kept = accounts.filter(a => a.id !== target.id && normalizePhone(a.phone) !== target.phone);
+  if (kept.length !== accounts.length) {
+    accounts = kept;
+    saveAccounts(accounts);
+  }
+  const cfg = loadAdminAccessConfig();
+  cfg.allowedPhones = cfg.allowedPhones.filter(p => p !== target.phone);
+  if (email) cfg.allowedEmails = cfg.allowedEmails.filter(x => x !== email);
+  saveAdminAccessConfig(cfg);
+  if (adminCloudUsersCache) adminCloudUsersCache = adminCloudUsersCache.filter(u => u.id !== target.id);
+}
+
 function initAdminEvents() {
+  const deleteForm = document.getElementById('adminDeleteUserForm');
+  const deleteConfirmBtn = document.getElementById('adminDeleteConfirmBtn');
+  if (deleteForm) {
+    deleteForm.onsubmit = (e) => {
+      e.preventDefault();
+      lookupAdminDeleteUser(document.getElementById('adminDeletePhone').value);
+    };
+  }
+  if (deleteConfirmBtn) deleteConfirmBtn.onclick = confirmAdminDeleteUser;
+
   const searchInp = document.getElementById('adminLoginSearch');
   const actionSel = document.getElementById('adminLoginActionFilter');
   const fbTypeSel = document.getElementById('adminFbTypeFilter');

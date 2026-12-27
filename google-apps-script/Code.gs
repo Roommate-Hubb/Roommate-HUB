@@ -17,6 +17,7 @@ const CONFIG = {
   REMIND_TOMORROW_DUTY: true,
   DEFAULT_QR_IMAGE_URL: '',
   MAX_OTP_ATTEMPTS: 5,
+  EMAIL_PROOF_SECONDS: 1800, // sau khi nhập đúng mã, có 30 phút để bấm Tạo tài khoản
   OTP_MAX_PER_EMAIL: 8, // số mã tối đa gửi tới một Gmail trong 6 giờ
   OTP_MAX_NEW_PER_DAY: 60, // số mã tối đa mỗi ngày cho Gmail chưa gắn tài khoản nào
   OTP_RESERVED_QUOTA: 20, // số thư mỗi ngày để dành cho khôi phục mật khẩu và nhắc nợ
@@ -78,7 +79,7 @@ function doPost(e) {
     const warnings = [];
     const supabaseActive = !!getSupabaseConfig_();
     const sheetOnlyLockEvents = ['private_feedback', 'sync_all', 'sync_schedule', 'monthly_fund_report'];
-    const hybridLockEvents = ['save_room', 'register_user', 'update_user_room', 'reset_user_password', 'update_user_profile', 'request_join_room', 'review_join_request'];
+    const hybridLockEvents = ['save_room', 'register_user', 'update_user_room', 'reset_user_password', 'update_user_profile', 'request_join_room', 'review_join_request', 'admin_delete_user'];
     const needsSheetLock = sheetOnlyLockEvents.indexOf(event) !== -1 || (!supabaseActive && hybridLockEvents.indexOf(event) !== -1);
     const lock = needsSheetLock ? LockService.getScriptLock() : null;
     if (lock) lock.waitLock(15000);
@@ -131,7 +132,7 @@ function doPost(e) {
         case 'send_email_otp':
           return jsonResponse_(handleSendEmailOtp_(data));
         case 'verify_email_otp':
-          return jsonResponse_(handleVerifyEmailOtp_(data));
+          return jsonResponse_(withEmailProof_(handleVerifyEmailOtp_(data), data && data.email));
         case 'save_room':
           return jsonResponse_(handleSaveRoom_(data));
         case 'get_room':
@@ -150,6 +151,8 @@ function doPost(e) {
           return jsonResponse_(handleFindUserForReset_(data));
         case 'list_users_admin':
           return jsonResponse_(handleListUsersAdmin_(data));
+        case 'admin_delete_user':
+          return jsonResponse_(handleAdminDeleteUser_(data));
         case 'reset_user_password': {
           const resetRes = handleResetUserPassword_(data);
           if (resetRes && resetRes.ok) CacheService.getScriptCache().remove('login_fail_' + normalizePhoneServer_(data.phone));
@@ -1264,12 +1267,12 @@ function handleSendEmailOtp_(data) {
   const cache = CacheService.getScriptCache();
   const rateKey = 'otp_rate_' + email;
   if (cache.get(rateKey)) {
-    return { ok: false, error: 'Vui lòng chờ 60 giây trước khi yêu cầu gửi lại mã OTP.' };
+    return { ok: false, code: 'otp_wait', error: 'Vui lòng chờ 60 giây trước khi yêu cầu gửi lại mã OTP.' };
   }
   const emailKey = 'otp_6h_' + email;
   const emailCount = Number(cache.get(emailKey) || '0');
   if (emailCount >= CONFIG.OTP_MAX_PER_EMAIL) {
-    return { ok: false, error: 'Gmail này đã nhận quá nhiều mã OTP. Vui lòng thử lại sau vài giờ.' };
+    return { ok: false, code: 'otp_wait', error: 'Gmail này đã nhận quá nhiều mã OTP. Vui lòng thử lại sau vài giờ.' };
   }
   // Đếm riêng người đã có tài khoản, để người lạ xin mã hàng loạt không làm tắc việc khôi phục mật khẩu
   const globalKey = isAccountEmail ? 'otp_global_10m_acc' : 'otp_global_10m';
@@ -1423,6 +1426,14 @@ function isActorServerAdmin_(actor) {
     .map(function (s) { return s.trim(); })
     .filter(Boolean)
     .indexOf(uid) !== -1;
+}
+
+// Nhập đúng OTP thì máy chủ cấp một mã chứng nhận dùng một lần cho Gmail đó, máy khách gửi kèm khi tạo tài khoản.
+function withEmailProof_(res, email) {
+  if (!res || !res.ok || !res.verified) return res;
+  const proof = Utilities.getUuid().replace(/-/g, '');
+  CacheService.getScriptCache().put('email_proof_' + proof, String(email || '').trim().toLowerCase(), CONFIG.EMAIL_PROOF_SECONDS);
+  return Object.assign({}, res, { emailProof: proof });
 }
 
 function handleVerifyEmailOtp_(data) {
@@ -2735,8 +2746,7 @@ function handleRegisterUserSupabase_(cfg, data) {
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
   const roomCode = data.roomCode ? normalizeRoomCode_(data.roomCode) : '';
-  const emailVerified = !!data.emailVerified;
-  const upsertIfMissing = !!data.upsertIfMissing;
+  const emailVerified = true; // handleRegisterUser_ đã kiểm tra
 
   if (!phone || !name || !passwordHash || !passwordSalt) {
     return { ok: false, error: 'Thiếu thông tin đăng ký bắt buộc.' };
@@ -2748,15 +2758,14 @@ function handleRegisterUserSupabase_(cfg, data) {
     'rm_users?select=id&phone=eq.' + encodeURIComponent(phone) + '&limit=1'
   );
   if (checkPhone.ok && Array.isArray(checkPhone.data) && checkPhone.data.length) {
-    // Không trả thông tin tài khoản có sẵn: ai cũng gọi được lệnh này chỉ với một số điện thoại
-    if (upsertIfMissing) return { ok: true, storage: 'supabase', existed: true };
+
     return { ok: false, error: 'Số điện thoại này đã được đăng ký tài khoản trên hệ thống.' };
   }
 
   if (email) {
     const checkEmail = findSbUsersByEmail_(cfg, email, 'id,email');
     if (checkEmail.ok && Array.isArray(checkEmail.data) && checkEmail.data.length) {
-      if (upsertIfMissing) return { ok: true, storage: 'supabase', existed: true };
+
       return { ok: false, error: 'Email này đã được đăng ký cho tài khoản khác.' };
     }
   }
@@ -3346,6 +3355,24 @@ function handleReviewJoinRequest_(data) {
 // ============================================================================
 
 function handleRegisterUser_(data) {
+  // Chỉ tin mã chứng nhận do chính máy chủ cấp, không tin emailVerified do máy khách tự khai
+  const email = String((data && data.email) || '').trim().toLowerCase();
+  const proof = String((data && data.emailProof) || '').trim();
+  const cache = CacheService.getScriptCache();
+  const proofKey = 'email_proof_' + proof;
+  if (!email || !/^[a-f0-9]{32}$/i.test(proof) || cache.get(proofKey) !== email) {
+    return {
+      ok: false,
+      code: 'email_not_verified',
+      error: 'Gmail chưa được xác minh hoặc đã quá 30 phút. Hãy bấm "Gửi mã" và nhập mã 6 số nhận được. Nếu không thấy nút này, hãy tải lại trang.'
+    };
+  }
+  const res = handleRegisterUserCore_(data);
+  if (res && res.ok) cache.remove(proofKey);
+  return res;
+}
+
+function handleRegisterUserCore_(data) {
   const sb = getSupabaseConfig_();
   if (sb) return handleRegisterUserSupabase_(sb, data);
   const phone = normalizePhoneServer_(data.phone);
@@ -3354,8 +3381,7 @@ function handleRegisterUser_(data) {
   const passwordHash = String(data.passwordHash || '').trim();
   const passwordSalt = String(data.passwordSalt || '').trim();
   const roomCode = data.roomCode ? normalizeRoomCode_(data.roomCode) : '';
-  const emailVerified = data.emailVerified ? 'YES' : 'NO';
-  const upsertIfMissing = !!data.upsertIfMissing;
+  const emailVerified = 'YES'; // handleRegisterUser_ đã kiểm tra
 
   if (!phone || !name || !passwordHash || !passwordSalt) {
     return { ok: false, error: 'Thiếu thông tin đăng ký bắt buộc.' };
@@ -3368,12 +3394,11 @@ function handleRegisterUser_(data) {
     const rowPhone = normalizePhoneServer_(values[i][2]);
     const rowEmail = String(values[i][3] || '').trim().toLowerCase();
     if (rowPhone === phone) {
-      // Không trả thông tin tài khoản có sẵn: ai cũng gọi được lệnh này chỉ với một số điện thoại
-      if (upsertIfMissing) return { ok: true, existed: true };
+
       return { ok: false, error: 'Số điện thoại này đã được đăng ký tài khoản trên hệ thống.' };
     }
     if (email && rowEmail && rowEmail === email) {
-      if (upsertIfMissing) return { ok: true, existed: true };
+
       return { ok: false, error: 'Email này đã được đăng ký cho tài khoản khác.' };
     }
   }
@@ -3564,6 +3589,131 @@ function handleListUsersAdmin_(data) {
     });
   }
   return { ok: true, storage: 'sheets', count: users.length, users: users };
+}
+
+// Tìm tài khoản theo SĐT ở nơi đang lưu (Supabase hoặc trang tính Users). user = null nghĩa là không có.
+function findUserAccountByPhone_(phone) {
+  const sb = getSupabaseConfig_();
+  if (sb) {
+    const res = supabaseRequest_(sb, 'get', 'rm_users?select=id,name,phone,email,room_code&phone=eq.' + encodeURIComponent(phone) + '&limit=1');
+    if (!res.ok || !Array.isArray(res.data)) return { ok: false, error: 'Lỗi tra cứu tài khoản trên Supabase (HTTP ' + res.status + ').' };
+    const u = res.data[0];
+    return { ok: true, user: u ? { id: String(u.id || ''), name: u.name || '', phone: phone, email: u.email || '', roomCode: String(u.room_code || '').trim().toUpperCase() } : null };
+  }
+  const values = getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a').getDataRange().getValues();
+  for (let i = 1; i < values.length; i++) {
+    if (normalizePhoneServer_(values[i][2]) !== phone) continue;
+    return {
+      ok: true,
+      rowNumber: i + 1,
+      user: { id: String(values[i][0] || '').trim(), name: String(values[i][1] || ''), phone: phone, email: String(values[i][3] || ''), roomCode: String(values[i][5] || '').trim().toUpperCase() }
+    };
+  }
+  return { ok: true, user: null };
+}
+
+// Giống luật xóa thành viên trên web: còn nợ, hoặc đã ứng tiền mà người khác chưa trả hết
+function hasUnsettledExpenses_(room, memberId) {
+  return (Array.isArray(room.expenses) ? room.expenses : []).some(function (exp) {
+    const parts = exp && Array.isArray(exp.participants) ? exp.participants : [];
+    const paid = (exp && exp.paidMap) || {};
+    if (!parts.some(function (pid) { return !paid[pid]; })) return false;
+    return exp.payerId === memberId || (parts.indexOf(memberId) !== -1 && !paid[memberId]);
+  });
+}
+
+// Quản trị viên xóa tài khoản theo SĐT. Lần gọi đầu CHỈ tra cứu, không xóa gì.
+// Muốn xóa thật phải gọi lại kèm confirmUserId đúng bằng mã tài khoản vừa tra được (web gửi sau khi bấm nút xác nhận).
+function handleAdminDeleteUser_(data) {
+  const actor = verifySessionToken_(data && data.sessionToken);
+  if (!actor) return { ok: false, code: 'auth_required', error: 'Vui lòng đăng xuất rồi đăng nhập lại để dùng quyền quản trị.' };
+  if (!isActorServerAdmin_(actor)) {
+    return { ok: false, code: 'not_admin', yourId: actor.uid, error: 'Máy chủ chưa nhận tài khoản của bạn là quản trị viên.' };
+  }
+  const phone = normalizePhoneServer_(data.phone);
+  if (!/^\d{9,11}$/.test(phone)) return { ok: false, error: 'Số điện thoại không hợp lệ.' };
+
+  const found = findUserAccountByPhone_(phone);
+  if (!found.ok) return found;
+  const user = found.user;
+  if (!user) return { ok: false, code: 'not_found', error: 'Không có tài khoản nào dùng số ' + phone + '.' };
+  if (user.id === actor.uid || phone === actor.phone) return { ok: false, error: 'Bạn không thể tự xóa tài khoản đang dùng.' };
+  if (isActorServerAdmin_({ uid: user.id })) return { ok: false, error: 'Đây là tài khoản quản trị viên. Hãy bỏ mã của người này khỏi ADMIN_USER_IDS trước.' };
+
+  let room = null;
+  let member = null;
+  let version = 0;
+  if (user.roomCode) {
+    const got = handleGetRoom_({ roomCode: user.roomCode, sinceVersion: 0, _internal: true });
+    if (got && got.ok && got.room) {
+      room = got.room;
+      version = Number(got.version || room.version || 1);
+      member = findActorMember_(room, { uid: user.id, phone: phone });
+    } else if (!got || got.code !== 'room_not_found') {
+      return { ok: false, error: 'Chưa xóa gì cả vì không đọc được phòng ' + user.roomCode + '. Vui lòng thử lại.' };
+    }
+  }
+
+  const members = room && Array.isArray(room.members) ? room.members : [];
+  const owner = members.find(function (m) { return m && m.id === room.ownerMemberId; }) || members[0];
+  const isDeputy = !!(member && room.deputyMemberId && room.deputyMemberId === member.id);
+  // Phòng chỉ có một mình người này thì giữ nguyên phòng, không ai bị ảnh hưởng
+  const inSharedRoom = !!member && members.length > 1;
+  if (inSharedRoom && member === owner) {
+    return { ok: false, code: 'is_owner', error: (user.name || phone) + ' đang là Chủ phòng ' + user.roomCode + ' có ' + members.length + ' người. Hãy chuyển quyền Chủ phòng cho người khác trước rồi mới xóa.' };
+  }
+  if (inSharedRoom && hasUnsettledExpenses_(room, member.id)) {
+    return { ok: false, code: 'unsettled', error: (user.name || phone) + ' còn khoản chi chưa tất toán trong phòng ' + user.roomCode + '. Hãy nhờ Chủ phòng đánh dấu đã đóng hoặc xóa khoản chi đó trước.' };
+  }
+
+  const accountKey = user.id || phone;
+  const confirmId = String((data && data.confirmUserId) || '').trim();
+  if (!confirmId) {
+    return {
+      ok: true,
+      preview: true,
+      user: { id: accountKey, name: user.name, phone: phone, email: user.email },
+      room: member ? { roomCode: user.roomCode, roomName: room.roomName || '', memberCount: members.length, role: member === owner ? 'owner' : isDeputy ? 'deputy' : 'member' } : null
+    };
+  }
+  if (confirmId !== accountKey) {
+    return { ok: false, code: 'changed', error: 'Chưa xóa gì cả vì số này vừa đổi sang tài khoản khác. Hãy nhập lại số điện thoại để kiểm tra.' };
+  }
+
+  // Gỡ khỏi phòng trước: nếu lưu phòng lỗi thì tài khoản vẫn còn và quản trị viên bấm lại được
+  if (inSharedRoom) {
+    room.members = members.filter(function (m) { return m !== member; });
+    if (isDeputy) room.deputyMemberId = '';
+    room.history = [{
+      id: 'h_' + Date.now(),
+      time: Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'HH:mm • dd/MM'),
+      text: 'Quản trị viên đã xóa tài khoản của ' + (member.name || user.name) + ' nên người này không còn trong phòng.'
+    }].concat(Array.isArray(room.history) ? room.history : []);
+    const saved = handleSaveRoom_({
+      roomCode: user.roomCode,
+      baseVersion: version,
+      updatedBy: 'Quản trị viên',
+      deletedIds: [member.id],
+      dirty: { fields: isDeputy ? ['deputyMemberId'] : [] },
+      roomState: room,
+      _internalSave: true
+    });
+    if (!saved.ok) return { ok: false, error: 'Chưa xóa gì cả vì không lưu được phòng ' + user.roomCode + ': ' + saved.error };
+  }
+
+  const sb = getSupabaseConfig_();
+  if (sb) {
+    const del = supabaseRequest_(sb, 'delete', 'rm_users?id=eq.' + encodeURIComponent(user.id), null, { 'Prefer': 'return=representation' });
+    if (!del.ok || !Array.isArray(del.data) || !del.data.length) {
+      return { ok: false, error: 'Chưa xóa được tài khoản trên Supabase (HTTP ' + del.status + '). Hãy bấm xóa lại.' };
+    }
+  } else {
+    getOrCreateSheet_('Users', USERS_HEADERS, '#0f172a').deleteRow(found.rowNumber);
+  }
+  revokeSessionsOfUser_(user.id);
+  CacheService.getScriptCache().remove('login_fail_' + phone);
+  Logger.log('Quản trị viên ' + actor.uid + ' đã xóa tài khoản ' + accountKey);
+  return { ok: true, deleted: true, user: { id: accountKey, name: user.name, phone: phone, email: user.email }, roomCode: inSharedRoom ? user.roomCode : '' };
 }
 
 function handleResetUserPassword_(data) {

@@ -72,10 +72,13 @@ function setTab(tab) {
   renderTabByName(tab);
   if (typeof updateAdminNavVisibility === 'function') updateAdminNavVisibility();
   if (typeof updateNavSlidingPill === 'function') requestAnimationFrame(updateNavSlidingPill);
-  if (typeof runStaggerReveal === 'function' && activePanel) runStaggerReveal(activePanel);
   if (window.lucide) lucide.createIcons();
+  if (typeof runStaggerReveal === 'function' && activePanel) runStaggerReveal(activePanel);
   if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+    // Tắt cuộn từ từ trong lúc này để tab mới hiện ngay ở đầu trang
+    document.documentElement.style.scrollBehavior = 'auto';
     window.scrollTo({ top: 0, behavior: 'auto' });
+    document.documentElement.style.scrollBehavior = '';
   }
   const activeMobBtn = document.querySelector(`#mobileNav .mnav-btn[data-tab="${tab}"]`);
   if (activeMobBtn && typeof activeMobBtn.scrollIntoView === 'function') {
@@ -147,7 +150,7 @@ function bootApp() {
   initMotionEvents();
 
   if (!currentUser) {
-    showAuthScreen('login');
+    showAuthScreen(readRegOtpMemo() ? 'register' : 'login'); // đang chờ nhập mã Gmail thì mở lại đúng màn hình đăng ký
   } else {
     hideAuthScreen();
     renderAll();

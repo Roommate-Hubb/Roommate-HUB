@@ -143,6 +143,7 @@
 
 #authScreen .auth-brand-title {
   font-family: 'Bungee', 'Chakra Petch', sans-serif;
+  font-weight: 400;
   letter-spacing: 0.02em;
 }
 
@@ -554,5 +555,288 @@
   #authScreen .auth-showcase-footer {
     margin-top: 1rem;
     padding-top: 0.75rem;
+  }
+}
+
+/* ==========================================================================
+   Phần đầu màn đăng nhập: chữ dịu mắt + trang trí chuyển động
+   Mọi hiệu ứng chỉ dùng transform / opacity / rotate nên không làm khựng máy.
+   ========================================================================== */
+#authScreen {
+  --deco-line: #000000;
+  --deco-wall: #2a3148;
+  --deco-off: #131a2b;
+  --deco-lamp: #ffe14d;
+  --deco-roof: #ff2e93;
+  --deco-drop: #00f0ff;
+  --deco-hand: #d4ff00;
+  --deco-hand-drop: #ff2e93;
+  --deco-spark: #00f0ff;
+  --deco-bar: #00f0ff, #ff2e93, #d4ff00;
+}
+
+body:not(.dark-theme):not(.dark-mode) #authScreen {
+  --deco-line: #0f172a;
+  --deco-wall: #f8fafc;
+  --deco-off: #64748b;
+  --deco-roof: #fb923c;
+  --deco-drop: #34d399;
+  --deco-hand: #fcd34d;
+  --deco-hand-drop: #0d9488;
+  --deco-spark: #0ea5e9;
+}
+
+/* --- Chữ: phông Bungee chỉ có một độ đậm, ép in đậm thêm là nét bị bít lại --- */
+#authScreen .auth-card h1.auth-brand-title {
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: 0.035em;
+}
+
+body.dark-theme #authScreen .auth-card h1.auth-brand-title,
+body.dark-mode #authScreen .auth-card h1.auth-brand-title {
+  color: #d3dfee !important;
+}
+
+#authScreen .auth-showcase .auth-brand-title {
+  color: #e3ebf4;
+}
+
+/* --- Dải màu trên cùng chảy nhẹ sang ngang --- */
+#authScreen .auth-card::before {
+  right: auto;
+  width: 200%;
+  background: linear-gradient(90deg, #00f0ff, #ff2e93, #d4ff00, #00f0ff, #ff2e93, #d4ff00, #00f0ff);
+}
+
+body:not(.dark-theme):not(.dark-mode) #authScreen .auth-card::before {
+  background: linear-gradient(90deg, #059669, #0d9488, #0ea5e9, #059669, #0d9488, #0ea5e9, #059669) !important;
+}
+
+/* --- Hình trang trí --- */
+#authScreen .auth-deco {
+  position: relative;
+  flex-shrink: 0;
+  margin-left: auto;
+  pointer-events: none;
+}
+
+#authScreen .auth-deco svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+#authScreen .auth-lodge {
+  width: 100px;
+  height: 60px;
+  margin-top: -10px;
+  margin-bottom: -6px;
+}
+
+#authScreen .auth-wave {
+  width: 46px;
+  height: 46px;
+  margin-top: -2px;
+  margin-bottom: -2px;
+}
+
+#authScreen .auth-wave-hand {
+  transform-origin: 52% 84%;
+}
+
+#authScreen .auth-lodge .auth-lodge-heart {
+  inset: -2px auto auto 47%;
+  width: 11px;
+  height: 11px;
+  opacity: 0;
+}
+
+/* --- Chuyển động --- */
+body.auth-locked #authScreen .auth-card::before {
+  animation: authBarFlow 9s linear infinite;
+}
+
+body.auth-locked #authScreen .auth-showcase::after {
+  animation: authGlow 6s ease-in-out infinite alternate;
+}
+
+body.auth-locked #authScreen .brand-logo-wrap {
+  animation:
+    motionLogoReveal 750ms var(--ease-spring) 80ms backwards,
+    authLogoHello 7s ease-in-out 1.4s infinite;
+}
+
+body.auth-locked #authScreen .auth-card .brand-logo-wrap {
+  animation-delay: 80ms, 2.6s;
+}
+
+body.auth-locked #authScreen .auth-showcase-kicker {
+  animation: authStamp 460ms var(--ease-spring) 320ms backwards;
+}
+
+body.auth-locked #authScreen .auth-deco {
+  animation: authStamp 520ms var(--ease-spring) 440ms backwards;
+}
+
+body.auth-locked #authScreen .auth-wave-hand {
+  animation: authWave 4.8s ease-in-out 900ms infinite;
+}
+
+body.auth-locked #authScreen .auth-wave-spark {
+  animation: authSpark 4.8s ease-in-out 900ms infinite;
+}
+
+body.auth-locked #authScreen .auth-lodge-lit-a {
+  animation: authLampA 9s linear 1.2s infinite;
+}
+
+body.auth-locked #authScreen .auth-lodge-lit-b {
+  animation: authLampB 9s linear 1.2s infinite;
+}
+
+body.auth-locked #authScreen .auth-lodge-lit-c {
+  animation: authLampC 9s linear 1.2s infinite;
+}
+
+body.auth-locked #authScreen .auth-lodge-heart {
+  animation: authHeart 4.5s ease-out 1.8s infinite;
+}
+
+/* Đang gõ số điện thoại / mật khẩu thì hình trang trí đứng yên cho đỡ rối mắt */
+body.auth-locked #authScreen:has(input:focus) .auth-deco svg,
+body.auth-locked #authScreen:has(input:focus) .auth-card::before,
+body.auth-locked #authScreen:has(input:focus) .auth-showcase::after {
+  animation-play-state: paused;
+}
+
+@keyframes authBarFlow {
+  from { transform: translate3d(-50%, 0, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes authGlow {
+  from { transform: scale(0.9); opacity: 0.7; }
+  to { transform: translate3d(-14px, 10px, 0) scale(1.35); opacity: 1; }
+}
+
+@keyframes authLogoHello {
+  0%, 22%, 100% { rotate: 0deg; }
+  5% { rotate: -6deg; }
+  10% { rotate: 5deg; }
+  15% { rotate: -3deg; }
+  19% { rotate: 1.5deg; }
+}
+
+@keyframes authStamp {
+  from { opacity: 0; scale: 1.35; }
+}
+
+@keyframes authWave {
+  0%, 34%, 100% { transform: rotate(0deg); }
+  6% { transform: rotate(-16deg); }
+  12% { transform: rotate(13deg); }
+  18% { transform: rotate(-13deg); }
+  24% { transform: rotate(10deg); }
+  30% { transform: rotate(-5deg); }
+}
+
+@keyframes authSpark {
+  0%, 32%, 100% { opacity: 0.25; }
+  5%, 26% { opacity: 1; }
+}
+
+@keyframes authLampA {
+  0%, 30% { opacity: 1; }
+  32%, 58% { opacity: 0; }
+  60%, 100% { opacity: 1; }
+}
+
+@keyframes authLampB {
+  0%, 12% { opacity: 0; }
+  14%, 72% { opacity: 1; }
+  74%, 100% { opacity: 0; }
+}
+
+@keyframes authLampC {
+  0%, 44% { opacity: 1; }
+  46%, 82% { opacity: 0; }
+  84%, 100% { opacity: 1; }
+}
+
+@keyframes authHeart {
+  0% { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.5); }
+  18% { opacity: 1; transform: translate3d(1px, 0, 0) scale(1); }
+  60% { opacity: 0; transform: translate3d(-3px, -15px, 0) scale(0.9); }
+  100% { opacity: 0; transform: translate3d(-3px, -15px, 0) scale(0.9); }
+}
+
+/* Màn hẹp: bàn tay thu nhỏ, đặt nổi ở góc để không lấy chỗ của chữ */
+@media (max-width: 959px) {
+  #authScreen .auth-wave {
+    position: absolute;
+    top: -9px;
+    right: 0;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+  }
+}
+
+@media (max-width: 819px) {
+  #authScreen .auth-lodge {
+    width: 80px;
+    height: 48px;
+    margin-top: -4px;
+    margin-bottom: 0;
+  }
+}
+
+@media (min-width: 820px) and (max-width: 899px) {
+  #authScreen .auth-card h1.auth-brand-title {
+    font-size: 18px;
+  }
+
+  #authScreen .auth-lodge {
+    width: 72px;
+    height: 43px;
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+}
+
+@media (max-width: 430px) {
+  #authScreen .auth-card h1.auth-brand-title {
+    font-size: 17px;
+    letter-spacing: 0.025em;
+  }
+}
+
+@media (max-width: 374px) {
+  #authScreen .auth-card h1.auth-brand-title {
+    letter-spacing: 0;
+  }
+
+  #authScreen .auth-lodge {
+    width: 72px;
+    height: 43px;
+    margin-top: 0;
+  }
+}
+
+@media (max-width: 359px) {
+  #authScreen .auth-deco {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #authScreen .auth-card::before,
+  #authScreen .auth-showcase::after,
+  #authScreen .auth-showcase-kicker,
+  #authScreen .auth-deco,
+  #authScreen .auth-deco svg {
+    animation: none !important;
   }
 }

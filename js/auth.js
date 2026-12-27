@@ -4,6 +4,26 @@
 
 let pendingResetPhone = null;
 let verifiedRegEmail = '';
+let regEmailProof = ''; // mã chứng nhận máy chủ cấp khi nhập đúng OTP, gửi kèm lúc tạo tài khoản
+let regOtpSentTo = '';
+let reRegisterAccount = null; // tài khoản chỉ còn trên máy này, đang được tạo lại trên máy chủ
+
+// Mở app Gmail lấy mã rồi quay lại, điện thoại có thể tải lại trang: nhớ trong tab này để còn ô nhập mã
+const REG_OTP_MEMO_KEY = 'rmh_reg_otp_v1';
+function saveRegOtpMemo(memo) {
+  try {
+    if (memo) sessionStorage.setItem(REG_OTP_MEMO_KEY, JSON.stringify({ ...memo, at: Date.now() }));
+    else sessionStorage.removeItem(REG_OTP_MEMO_KEY);
+  } catch (_) {}
+}
+function readRegOtpMemo() {
+  try {
+    const memo = JSON.parse(sessionStorage.getItem(REG_OTP_MEMO_KEY) || 'null');
+    return memo && memo.email && Date.now() - Number(memo.at || 0) < 10 * 60 * 1000 ? memo : null;
+  } catch (_) {
+    return null;
+  }
+}
 
 function validateStrongPassword(password) {
   const pw = String(password || '');
@@ -494,10 +514,16 @@ function initAuthEvents() {
   const regOtpInput = document.getElementById('regEmailOtpInput');
   const regConfirmOtpBtn = document.getElementById('regConfirmEmailOtpBtn');
 
+  const hasAuthServer = () => typeof getActiveAppsScriptUrl === 'function' && !!getActiveAppsScriptUrl();
+  // Tài khoản đang tạo lại trên máy chủ thì không tính là trùng với chính nó
+  const otherLocalAccounts = () => accounts.filter(
+    a => !reRegisterAccount || normalizePhone(a.phone) !== normalizePhone(reRegisterAccount.phone)
+  );
+
   const updateRegPhoneLive = () => {
     if (!regPhoneInput) return;
     const res = inspectVietnamPhone(regPhoneInput.value, {
-      existingPhones: accounts.map(a => a.phone),
+      existingPhones: otherLocalAccounts().map(a => a.phone),
       duplicateMessage: 'Số điện thoại này đã được đăng ký tài khoản.'
     });
     const zaloLink = res.valid
@@ -513,22 +539,25 @@ function initAuthEvents() {
     if (!regEmailInput) return;
     const raw = regEmailInput.value.trim();
     const res = inspectEmailAddress(raw, {
-      existingEmails: accounts.map(a => a.email).filter(Boolean),
+      existingEmails: otherLocalAccounts().map(a => a.email).filter(Boolean),
       duplicateMessage: 'Email này đã được đăng ký cho tài khoản khác.'
     });
-    if (verifiedRegEmail && verifiedRegEmail !== res.normalized) {
-      verifiedRegEmail = '';
-    }
     const isVerified = res.valid && verifiedRegEmail && verifiedRegEmail === res.normalized;
-    const hasAppsScript = typeof getActiveAppsScriptUrl === 'function' && !!getActiveAppsScriptUrl();
+    const hasAppsScript = hasAuthServer();
+    const isWaitingCode = res.valid && !isVerified && hasAppsScript && regOtpSentTo === res.normalized;
     if (regSendOtpBtn) {
       regSendOtpBtn.classList.toggle('hidden', !res.valid || isVerified || !hasAppsScript);
+      if (!regSendOtpBtn.disabled) regSendOtpBtn.textContent = isWaitingCode ? 'Gửi lại' : 'Gửi mã';
     }
-    if (isVerified && regOtpRow) regOtpRow.classList.add('hidden');
+    if (regOtpRow) regOtpRow.classList.toggle('hidden', !isWaitingCode);
+    const labelEl = document.getElementById('regEmailLabel');
+    if (labelEl && !hasAppsScript) labelEl.textContent = 'Email (tùy chọn khi chưa gắn máy chủ)';
+    let okText = 'Đã xác minh Gmail!';
+    if (!hasAppsScript) okText = `${res.message} (Gắn APPS_SCRIPT_URL để bật gửi mã OTP thật)`;
+    else if (isWaitingCode) okText = 'Nhập mã 6 số trong hộp thư Gmail này vào ô bên dưới.';
+    else if (!isVerified) okText = `${res.message} Bấm "Gửi mã" để xác minh.`;
     renderFieldFeedback('regEmailFeedback', res, {
-      okText: isVerified
-        ? 'Đã xác minh Gmail tồn tại!'
-        : (res.message + (hasAppsScript ? '' : ' (Gắn APPS_SCRIPT_URL để bật gửi mã OTP thật)')),
+      okText,
       onApplySuggestion: (fixed) => {
         regEmailInput.value = fixed;
         updateRegEmailLive();
@@ -547,41 +576,85 @@ function initAuthEvents() {
       regSendOtpBtn.textContent = 'Đang gửi...';
       const resp = await callEmailOtpApi({ event: 'send_email_otp', email, name, purpose: 'Đăng ký tài khoản RoomMate Hub' });
       regSendOtpBtn.disabled = false;
-      regSendOtpBtn.textContent = 'Gửi lại';
+      // Mất phản hồi hoặc phải chờ gửi lại thì mã có thể đã tới Gmail rồi: vẫn mở ô nhập mã
+      const mayHaveCode = resp.ok || resp.code === 'otp_wait' || resp.noAnswer;
+      if (mayHaveCode) {
+        regOtpSentTo = email;
+        saveRegOtpMemo({ email, name: document.getElementById('regName').value.trim(), phone: regPhoneInput.value.trim() });
+      }
+      updateRegEmailLive();
+      if (mayHaveCode && !regOtpRow.classList.contains('hidden')) regOtpInput.focus();
       if (resp.ok) {
-        regOtpRow.classList.remove('hidden');
-        regOtpInput.focus();
         showToast(`Đã gửi mã xác minh 6 số tới ${email}. Hãy kiểm tra hộp thư!`, 'success');
+      } else if (resp.noAnswer) {
+        showToast('Chưa nhận được phản hồi từ máy chủ. Nếu Gmail đã có mã thì nhập vào ô bên dưới, chưa có thì đợi 1 phút rồi bấm Gửi lại.', 'error');
       } else {
-        showToast(resp.error || 'Không gửi được mã xác minh Email.', 'error');
+        showToast(`${resp.error || 'Không gửi được mã xác minh Email.'}${mayHaveCode ? ' Nếu Gmail đã có mã thì nhập vào ô bên dưới.' : ''}`, 'error');
       }
     };
   }
 
-  if (regConfirmOtpBtn) {
-    regConfirmOtpBtn.onclick = async () => {
-      const email = regEmailInput.value.trim().toLowerCase();
-      const code = (regOtpInput.value || '').trim();
-      if (!/^\d{6}$/.test(code)) {
-        showToast('Vui lòng nhập đủ 6 chữ số OTP từ Gmail.', 'error');
-        return;
-      }
-      regConfirmOtpBtn.disabled = true;
-      regConfirmOtpBtn.textContent = 'Kiểm tra...';
-      const resp = await callEmailOtpApi({ event: 'verify_email_otp', email, code });
-      regConfirmOtpBtn.disabled = false;
-      regConfirmOtpBtn.textContent = 'Xác nhận mã';
-      if (resp.ok && resp.verified) {
-        verifiedRegEmail = email;
-        regOtpRow.classList.add('hidden');
-        regOtpInput.value = '';
-        updateRegEmailLive();
-        showToast('Xác minh Gmail thành công!', 'success');
-      } else {
-        showToast(resp.error || 'Mã OTP không đúng hoặc đã hết hạn.', 'error');
-      }
+  const confirmRegOtp = async () => {
+    if (regConfirmOtpBtn.disabled) return false;
+    const email = regEmailInput.value.trim().toLowerCase();
+    const code = (regOtpInput.value || '').replace(/\s/g, '');
+    if (!/^\d{6}$/.test(code)) {
+      showToast('Vui lòng nhập đủ 6 chữ số trong thư Gmail vừa nhận.', 'error');
+      if (typeof triggerShake === 'function') triggerShake(regOtpRow);
+      regOtpInput.focus();
+      return false;
+    }
+    regConfirmOtpBtn.disabled = true;
+    regConfirmOtpBtn.textContent = 'Kiểm tra...';
+    const resp = await callEmailOtpApi({ event: 'verify_email_otp', email, code });
+    regConfirmOtpBtn.disabled = false;
+    regConfirmOtpBtn.textContent = 'Xác nhận mã';
+    if (!resp.ok || !resp.verified) {
+      showToast(resp.error || 'Mã OTP không đúng hoặc đã hết hạn.', 'error');
+      return false;
+    }
+    verifiedRegEmail = email;
+    regEmailProof = resp.emailProof || '';
+    regOtpSentTo = '';
+    saveRegOtpMemo(null);
+    regOtpInput.value = '';
+    updateRegEmailLive();
+    showToast('Xác minh Gmail thành công!', 'success');
+    return verifiedRegEmail === email;
+  };
+  if (regConfirmOtpBtn) regConfirmOtpBtn.onclick = confirmRegOtp;
+  if (regOtpInput) {
+    regOtpInput.onkeydown = (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      confirmRegOtp();
     };
   }
+
+  const otpMemo = readRegOtpMemo();
+  if (otpMemo && regEmailInput && !regEmailInput.value) {
+    document.getElementById('regName').value = otpMemo.name || '';
+    if (regPhoneInput) regPhoneInput.value = otpMemo.phone || '';
+    regEmailInput.value = otpMemo.email;
+    regOtpSentTo = otpMemo.email;
+    updateRegPhoneLive();
+  }
+  updateRegEmailLive();
+
+  // Đúng mật khẩu nhưng tài khoản chỉ còn trên máy này: tạo lại trên máy chủ cũng phải xác minh Gmail
+  const startReRegister = (found, pass) => {
+    reRegisterAccount = found;
+    switchAuthMode('register');
+    document.getElementById('regName').value = found.name || '';
+    document.getElementById('regPassword').value = pass;
+    document.getElementById('regConfirm').value = pass;
+    regPhoneInput.value = found.phone || '';
+    regEmailInput.value = found.email || '';
+    updatePasswordRulesUI(pass);
+    updateRegPhoneLive();
+    updateRegEmailLive();
+    showToast('Tài khoản này chưa có trên máy chủ. Hãy xác minh Gmail rồi bấm Tạo tài khoản để dùng tiếp, dữ liệu trên máy vẫn giữ nguyên.', 'dark');
+  };
 
   document.getElementById('openForgotBtn').onclick = () => {
     document.getElementById('forgotStep1').classList.remove('hidden');
@@ -641,12 +714,16 @@ function initAuthEvents() {
         showToast(`Máy chủ đang gặp sự cố nên chưa đăng nhập được, không phải do sai mật khẩu. Vui lòng thử lại sau ít phút.${cloudRes.error ? ` (${cloudRes.error})` : ''}`, 'error');
         return;
       } else {
-        // Fallback cục bộ chỉ khi chưa cấu hình máy chủ hoặc tài khoản cũ chưa lên Sheet
+        // Chưa cấu hình máy chủ, hoặc máy chủ không có tài khoản này nhưng máy đang dùng thì có
         const found = accounts.find(a => normalizePhone(a.phone) === phone);
         const ok = found ? await verifyAccountPassword(found, pass) : false;
         if (!ok) {
           showToast(accounts.length ? 'Sai số điện thoại hoặc mật khẩu.' : 'Sai số điện thoại/mật khẩu hoặc chưa có tài khoản trên hệ thống.', 'error');
           if (typeof triggerShake === 'function') triggerShake(document.querySelector('#authScreen .auth-card'));
+          return;
+        }
+        if (cloudRes && !cloudRes.unconfigured) {
+          startReRegister(found, pass);
           return;
         }
         if (!found.id) {
@@ -661,30 +738,7 @@ function initAuthEvents() {
           emailVerified: !!found.emailVerified,
           roomCode: found.roomCode || ''
         };
-        // Tự động sao lưu tài khoản cũ lên Google Sheet Users nếu đang có mạng
-        if (cloudRes && !cloudRes.offline && found.passwordHash && found.passwordSalt) {
-          // Phải chờ kết quả để nhận phiên đăng nhập, nếu không thì lần dùng này không đồng bộ được
-          const backup = await callCloudAuthApi({
-            event: 'register_user',
-            upsertIfMissing: true,
-            id: found.id,
-            name: found.name,
-            phone: found.phone,
-            email: found.email || '',
-            emailVerified: !!found.emailVerified,
-            roomCode: found.roomCode || '',
-            passwordHash: found.passwordHash,
-            passwordSalt: found.passwordSalt
-          });
-          if (backup && backup.ok && backup.sessionToken) {
-            loggedUser.sessionToken = backup.sessionToken;
-            if (backup.user && backup.user.id && backup.user.id !== found.id) {
-              found.id = backup.user.id;
-              loggedUser.id = backup.user.id;
-              saveAccounts(accounts);
-            }
-          }
-        }
+
       }
 
       if (typeof lockFeedbackAdmin === 'function') lockFeedbackAdmin(false);
@@ -751,7 +805,7 @@ function initAuthEvents() {
       return;
     }
     const phoneCheck = inspectVietnamPhone(rawPhone, {
-      existingPhones: accounts.map(a => a.phone),
+      existingPhones: otherLocalAccounts().map(a => a.phone),
       duplicateMessage: 'Số điện thoại này đã được đăng ký.'
     });
     updateRegPhoneLive();
@@ -761,9 +815,14 @@ function initAuthEvents() {
       return;
     }
     let normalizedEmail = '';
+    if (!email && hasAuthServer()) {
+      showToast('Vui lòng nhập Gmail để nhận mã xác minh. Tài khoản chỉ được tạo sau khi xác minh Gmail.', 'error');
+      regEmailInput.focus();
+      return;
+    }
     if (email) {
       const emailCheck = inspectEmailAddress(email, {
-        existingEmails: accounts.map(a => a.email).filter(Boolean),
+        existingEmails: otherLocalAccounts().map(a => a.email).filter(Boolean),
         duplicateMessage: 'Email này đã được đăng ký cho tài khoản khác.'
       });
       updateRegEmailLive();
@@ -790,8 +849,14 @@ function initAuthEvents() {
       document.getElementById('regConfirm').focus();
       return;
     }
-    if (accounts.some(a => normalizePhone(a.phone) === phone)) {
+    if (otherLocalAccounts().some(a => normalizePhone(a.phone) === phone)) {
       showToast('Số điện thoại này đã được đăng ký.', 'error');
+      return;
+    }
+    if (hasAuthServer() && verifiedRegEmail !== normalizedEmail && regOtpSentTo !== normalizedEmail) {
+      showToast('Bạn cần xác minh Gmail trước: bấm "Gửi mã", rồi nhập mã 6 số nhận được trong hộp thư.', 'error');
+      if (typeof triggerShake === 'function') triggerShake(regSendOtpBtn);
+      regSendOtpBtn.focus();
       return;
     }
 
@@ -800,9 +865,15 @@ function initAuthEvents() {
     if (regSubmitBtn) { regSubmitBtn.disabled = true; regSubmitBtn.textContent = 'Đang tạo tài khoản...'; }
 
     try {
+      // Đã gửi mã nhưng chưa bấm "Xác nhận mã": kiểm tra luôn mã đang có trong ô
+      if (hasAuthServer() && verifiedRegEmail !== normalizedEmail) {
+        const confirmed = await confirmRegOtp();
+        if (!confirmed || verifiedRegEmail !== normalizedEmail) return;
+      }
+      const redo = reRegisterAccount && normalizePhone(reRegisterAccount.phone) === phone ? reRegisterAccount : null;
       const salt = generateSalt(16);
       const passwordHash = await hashSecretAsync(pass, salt);
-      const userId = generateUid('u');
+      const userId = (redo && redo.id) || generateUid('u');
       const emailVerified = !!(normalizedEmail && verifiedRegEmail === normalizedEmail);
 
       // Lưu tài khoản (chỉ lưu mật khẩu đã băm SHA-256 + salt) lên trang tính Users của Google Sheet
@@ -813,17 +884,40 @@ function initAuthEvents() {
         name,
         email: normalizedEmail,
         emailVerified,
-        roomCode: '',
+        emailProof: regEmailProof,
+        roomCode: (redo && redo.roomCode) || '',
         passwordHash,
         passwordSalt: salt
       });
       if (cloudReg && !cloudReg.ok && !cloudReg.unconfigured) {
+        if (cloudReg.code === 'email_not_verified') {
+          verifiedRegEmail = '';
+          regEmailProof = '';
+          updateRegEmailLive();
+        }
         showToast(
           cloudReg.offline
             ? (cloudReg.error || 'Không thể kết nối máy chủ để tạo tài khoản. Vui lòng kiểm tra mạng và thử lại.')
             : (cloudReg.error || 'Không thể đăng ký tài khoản trên hệ thống.'),
           'error'
         );
+        return;
+      }
+
+      if (redo && cloudReg && cloudReg.ok) {
+        // Tài khoản đã có lại trên máy chủ: đăng nhập như bình thường để lấy đúng phòng cũ
+        reRegisterAccount = null;
+        verifiedRegEmail = '';
+        regEmailProof = '';
+        e.target.reset();
+        updatePasswordRulesUI('');
+        updateRegPhoneLive();
+        updateRegEmailLive();
+        switchAuthMode('login');
+        const loginForm = document.getElementById('loginForm');
+        document.getElementById('loginPhone').value = phone;
+        document.getElementById('loginPassword').value = pass;
+        await loginForm.onsubmit({ preventDefault() {}, target: loginForm });
         return;
       }
 
@@ -839,6 +933,8 @@ function initAuthEvents() {
       currentUser = { id: finalUserId, phone, name, email: normalizedEmail, emailVerified, roomCode: '', sessionToken: (cloudReg && cloudReg.sessionToken) || '' };
       saveSession(currentUser);
       verifiedRegEmail = '';
+      regEmailProof = '';
+      reRegisterAccount = null;
       e.target.reset();
       updatePasswordRulesUI('');
       updateRegPhoneLive();

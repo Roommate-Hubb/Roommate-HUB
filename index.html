@@ -34,11 +34,11 @@
       }
     };
   </script>
-  <link rel="stylesheet" href="css/styles.css?v=49-1" />
-  <link rel="stylesheet" href="css/motion.css" />
-  <link rel="stylesheet" href="css/classic-theme.css" />
-  <link rel="stylesheet" href="css/graffiti-auth.css" />
-  <link rel="stylesheet" href="css/minimal-graffiti-dashboard.css" />
+  <link rel="stylesheet" href="css/styles.css?v=54-1" />
+  <link rel="stylesheet" href="css/motion.css?v=54-1" />
+  <link rel="stylesheet" href="css/classic-theme.css?v=54-1" />
+  <link rel="stylesheet" href="css/graffiti-auth.css?v=54-1" />
+  <link rel="stylesheet" href="css/minimal-graffiti-dashboard.css?v=54-1" />
 </head>
 <body class="min-h-screen antialiased auth-locked">
   <!-- AUTH SCREEN (Shown when not logged in) -->
@@ -54,6 +54,21 @@
             <div>
               <p class="auth-brand-title text-base font-semibold text-white leading-tight">RoomMate Hub</p>
               <p class="text-[11px] text-amber-200/80">Sổ tay sinh hoạt chung</p>
+            </div>
+            <div class="auth-deco auth-lodge" aria-hidden="true">
+              <svg viewBox="0 0 100 60" fill="none" stroke-linejoin="round">
+                <path d="M3 57V29H28V20H72V25H97V57Z" transform="translate(3 3)" fill="var(--deco-drop)" />
+                <path d="M24 22L50 4L76 22Z" transform="translate(3 3)" fill="var(--deco-drop)" />
+                <rect x="9" y="19" width="13" height="10" rx="2.5" fill="#94a3b8" stroke="var(--deco-line)" stroke-width="2" />
+                <path d="M3 57V29H28V57ZM72 57V25H97V57ZM28 57V20H72V57Z" fill="var(--deco-wall)" stroke="var(--deco-line)" stroke-width="2.5" />
+                <path d="M24 22L50 4L76 22Z" fill="var(--deco-roof)" stroke="var(--deco-line)" stroke-width="2.5" />
+                <path d="M6.500 35h7.500v9h-7.500zM17 35h7.500v9h-7.500zM32 26h9v9h-9zM45.500 26h9v9h-9zM59 26h9v9h-9zM32 41h9v9h-9zM59 41h9v9h-9zM75.500 30h8v9h-8zM86 30h8v9h-8zM75.500 44h8v9h-8zM86 44h8v9h-8z" fill="var(--deco-off)" stroke="var(--deco-line)" stroke-width="1" />
+                <path d="M45 57V44a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2V57Z" fill="var(--deco-drop)" stroke="var(--deco-line)" stroke-width="2" />
+              </svg>
+              <svg class="auth-lodge-lit-a" viewBox="0 0 100 60"><path d="M6.500 35h7.500v9h-7.500zM45.500 26h9v9h-9zM59 41h9v9h-9zM86 30h8v9h-8z" fill="var(--deco-lamp)" stroke="var(--deco-line)" stroke-width="1" /></svg>
+              <svg class="auth-lodge-lit-b" viewBox="0 0 100 60"><path d="M32 41h9v9h-9zM59 26h9v9h-9zM75.500 44h8v9h-8z" fill="var(--deco-lamp)" stroke="var(--deco-line)" stroke-width="1" /></svg>
+              <svg class="auth-lodge-lit-c" viewBox="0 0 100 60"><path d="M17 35h7.500v9h-7.500zM32 26h9v9h-9zM75.500 30h8v9h-8zM86 44h8v9h-8z" fill="var(--deco-lamp)" stroke="var(--deco-line)" stroke-width="1" /></svg>
+              <svg class="auth-lodge-heart" viewBox="0 0 12 12"><path d="M6 10.500C2.500 8 1.200 6.300 1.200 4.400A2.500 2.500 0 0 1 6 3.300A2.500 2.500 0 0 1 10.800 4.400C10.800 6.300 9.500 8 6 10.500Z" fill="var(--deco-roof)" stroke="var(--deco-line)" stroke-width="1" /></svg>
             </div>
           </div>
 
@@ -94,13 +109,21 @@
 
       <!-- Right Auth Card (Forms) -->
       <div class="w-full card auth-card p-6 sm:p-8">
-        <div class="flex items-center gap-3 mb-5 md:mb-6">
+        <div class="relative flex items-center gap-3 mb-5 md:mb-6">
           <div class="brand-logo-wrap w-11 h-11 rounded-xl bg-white border border-slate-200 flex items-center justify-center shadow-sm overflow-hidden shrink-0">
             <img src="assets/logo.jpg" alt="RoomMate Hub Logo" class="w-full h-full object-contain p-0.5" />
           </div>
           <div>
             <h1 class="auth-brand-title text-lg font-bold text-slate-900 leading-tight">Chào mừng trở lại</h1>
             <p class="text-xs text-slate-500">Đăng nhập hoặc tạo tài khoản để quản lý phòng</p>
+          </div>
+          <div class="auth-deco auth-wave" aria-hidden="true">
+            <svg class="auth-wave-spark" viewBox="0 0 48 48" fill="none" stroke="var(--deco-spark)" stroke-width="2.6" stroke-linecap="round"><path d="M5 17Q5.500 12 9 8.500M43 12Q45.500 16 45 21" /></svg>
+            <svg class="auth-wave-hand" viewBox="0 0 48 48" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 26L15.500 14.500M23 24L22.500 10.500M28 24.500L29.500 12M32 27L35.500 18.500M18.500 34L11 27.500M18 27H32V34Q32 39 27 39H23Q18 39 18 34Z" transform="translate(2.500 2.500)" fill="var(--deco-hand-drop)" stroke="var(--deco-hand-drop)" stroke-width="9.400" />
+              <path d="M18 26L15.500 14.500M23 24L22.500 10.500M28 24.500L29.500 12M32 27L35.500 18.500M18.500 34L11 27.500M18 27H32V34Q32 39 27 39H23Q18 39 18 34Z" fill="var(--deco-line)" stroke="var(--deco-line)" stroke-width="9.400" />
+              <path d="M18 26L15.500 14.500M23 24L22.500 10.500M28 24.500L29.500 12M32 27L35.500 18.500M18.500 34L11 27.500M18 27H32V34Q32 39 27 39H23Q18 39 18 34Z" fill="var(--deco-hand)" stroke="var(--deco-hand)" stroke-width="4.600" />
+            </svg>
           </div>
         </div>
 
@@ -177,15 +200,19 @@
           </div>
         </div>
         <div>
-          <label class="block text-xs font-semibold text-slate-700 mb-1">Email (tùy chọn — khuyên dùng Gmail thật để khôi phục MK)</label>
+          <label id="regEmailLabel" for="regEmail" class="block text-xs font-semibold text-slate-700 mb-1">Gmail (bắt buộc, cần nhập mã xác minh)</label>
           <div class="flex gap-2">
             <input id="regEmail" type="email" placeholder="example@gmail.com" class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
-            <button type="button" id="regSendEmailOtpBtn" class="hidden shrink-0 px-3 py-2 rounded-xl border border-brand-200 bg-brand-50 text-brand-700 text-xs font-semibold hover:bg-brand-100 transition">Xác minh</button>
+            <button type="button" id="regSendEmailOtpBtn" class="hidden shrink-0 px-3 py-2 rounded-xl border border-brand-200 bg-brand-50 text-brand-700 text-xs font-semibold hover:bg-brand-100 transition">Gửi mã</button>
           </div>
           <div id="regEmailFeedback" class="mt-1 text-[11px] min-h-[16px]"></div>
-          <div id="regEmailOtpRow" class="hidden mt-2 flex gap-2">
-            <input id="regEmailOtpInput" type="text" inputmode="numeric" maxlength="6" placeholder="Nhập mã 6 số từ Gmail" class="flex-1 min-w-0 px-3 py-2 rounded-xl border border-brand-300 bg-brand-50/40 text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
-            <button type="button" id="regConfirmEmailOtpBtn" class="shrink-0 px-3 py-2 rounded-xl bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition">Xác nhận mã</button>
+          <div id="regEmailOtpRow" class="hidden mt-2">
+            <label for="regEmailOtpInput" class="block text-xs font-semibold text-slate-700 mb-1">Mã xác nhận 6 số</label>
+            <div class="flex gap-2">
+              <input id="regEmailOtpInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="Nhập mã 6 số từ Gmail" class="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-brand-300 bg-brand-50/40 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <button type="button" id="regConfirmEmailOtpBtn" class="shrink-0 px-3 py-2 rounded-xl bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 transition">Xác nhận mã</button>
+            </div>
+            <p class="mt-1 text-[11px] text-slate-500">Mã dùng được trong 10 phút. Không thấy thư thì xem mục Thư rác (Spam).</p>
           </div>
         </div>
         <button type="submit" class="btn-primary w-full py-2.5 rounded-xl text-sm font-semibold shadow-sm">Tạo tài khoản & Bắt đầu</button>
@@ -1164,6 +1191,21 @@
             </div>
           </div>
 
+          <!-- Xóa tài khoản người dùng -->
+          <div id="adminDeleteCard" class="card p-4 lg:p-5 space-y-3">
+            <div>
+              <h4 class="text-sm font-bold text-slate-900">Xóa tài khoản người dùng</h4>
+              <p class="text-[11px] text-slate-500">Nhập số điện thoại của tài khoản cần xóa. Web sẽ hiện thông tin người đó và hỏi lại trước khi xóa.</p>
+            </div>
+            <form id="adminDeleteUserForm" class="flex flex-col sm:flex-row gap-2">
+              <input id="adminDeletePhone" type="tel" inputmode="tel" autocomplete="off" required aria-label="Số điện thoại tài khoản cần xóa" placeholder="Nhập số điện thoại (VD: 0912345678)" class="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <button type="submit" id="adminDeleteUserBtn" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700 disabled:opacity-60 transition shrink-0 inline-flex items-center justify-center gap-1.5">
+                <i data-lucide="user-x" class="w-3.5 h-3.5"></i> <span>Xóa tài khoản</span>
+              </button>
+            </form>
+            <p id="adminDeleteNote" role="status" class="hidden"></p>
+          </div>
+
           <div class="grid grid-cols-1 xl:grid-cols-2 gap-5">
             <div class="card p-4 lg:p-5 space-y-3 min-w-0">
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1201,6 +1243,26 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Hỏi lại trước khi xóa tài khoản -->
+  <div id="adminDeleteModal" role="dialog" aria-modal="true" aria-labelledby="adminDeleteTitle" class="fixed inset-0 z-[60] hidden items-center justify-center p-4 modal-backdrop">
+    <div class="bg-white rounded-2xl w-full max-w-md shadow-2xl border border-slate-200 overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+          <i data-lucide="user-x" class="w-5 h-5"></i>
+        </div>
+        <h3 id="adminDeleteTitle" class="text-sm font-bold text-slate-900">Bạn có chắc muốn xóa tài khoản này?</h3>
+      </div>
+      <div class="p-5 space-y-3.5">
+        <div id="adminDeleteInfo" class="space-y-1.5"></div>
+        <div id="adminDeleteNotes" class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 leading-relaxed space-y-1"></div>
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button type="button" id="adminDeleteCancelBtn" data-close="adminDeleteModal" class="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-60 transition">Không xóa</button>
+          <button type="button" id="adminDeleteConfirmBtn" class="px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 disabled:opacity-60 transition">Có, xóa tài khoản</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1257,27 +1319,27 @@
   <input id="bgFileInput" type="file" accept="image/*" class="hidden" />
 
     <!-- Modular JavaScript Files (Each feature separated cleanly) -->
-  <script src="js/config.js?v=49-1"></script>
-  <script src="js/ai-skill.js?v=49-1"></script>
-  <script src="js/utils.js?v=49-1"></script>
-  <script src="js/motion.js?v=49-1"></script>
-  <script src="js/state.js?v=49-1"></script>
-  <script src="js/theme.js?v=49-1"></script>
-  <script src="js/auth.js?v=49-1"></script>
-  <script src="js/chores.js?v=49-1"></script>
-  <script src="js/fund.js?v=49-1"></script>
-  <script src="js/trips.js?v=49-1"></script>
-  <script src="js/ai.js?v=49-1"></script>
-  <script src="js/roomchat.js?v=49-1"></script>
-  <script src="js/dashboard.js?v=49-1"></script>
-  <script src="js/zalo.js?v=49-1"></script>
-  <script src="js/stats.js?v=49-1"></script>
-  <script src="js/feedback.js?v=49-1"></script>
-  <script src="js/modals-templates.js?v=49-1"></script>
-  <script src="js/modals.js?v=49-1"></script>
-  <script src="js/mobile-ux.js?v=49-1"></script>
-  <script src="js/ambient.js?v=49-1"></script>
-  <script src="js/admin.js?v=49-1"></script>
-  <script src="js/app.js?v=49-1"></script>
+  <script src="js/config.js?v=54-1"></script>
+  <script src="js/ai-skill.js?v=54-1"></script>
+  <script src="js/utils.js?v=54-1"></script>
+  <script src="js/motion.js?v=54-1"></script>
+  <script src="js/state.js?v=54-1"></script>
+  <script src="js/theme.js?v=54-1"></script>
+  <script src="js/auth.js?v=54-1"></script>
+  <script src="js/chores.js?v=54-1"></script>
+  <script src="js/fund.js?v=54-1"></script>
+  <script src="js/trips.js?v=54-1"></script>
+  <script src="js/ai.js?v=54-1"></script>
+  <script src="js/roomchat.js?v=54-1"></script>
+  <script src="js/dashboard.js?v=54-1"></script>
+  <script src="js/zalo.js?v=54-1"></script>
+  <script src="js/stats.js?v=54-1"></script>
+  <script src="js/feedback.js?v=54-1"></script>
+  <script src="js/modals-templates.js?v=54-1"></script>
+  <script src="js/modals.js?v=54-1"></script>
+  <script src="js/mobile-ux.js?v=54-1"></script>
+  <script src="js/ambient.js?v=54-1"></script>
+  <script src="js/admin.js?v=54-1"></script>
+  <script src="js/app.js?v=54-1"></script>
 </body>
 </html>
