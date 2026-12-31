@@ -287,6 +287,7 @@ async function sendMonthlyReportToBot(skipConfirm = false) {
     const notes = [];
     if (debtsNoEmail.length) notes.push(`bỏ qua ${debtsNoEmail.length} bạn chưa có Gmail: ${debtsNoEmail.map(x => x.memberName).join(', ')}`);
     if (res.skippedQuota) notes.push(`${res.skippedQuota} bạn chưa gửi được vì hết hạn mức Gmail hôm nay`);
+    if (res.skippedLimit) notes.push(`${res.skippedLimit} bạn chưa có tài khoản trong phòng, hôm nay đã hết lượt gửi thư cho nhóm này`);
     if (res.failed) notes.push(`${res.failed} bạn gửi lỗi, hãy kiểm tra lại Gmail`);
     return `Đã gửi Email nhắc đóng tiền kèm QR cho ${sent} bạn!${notes.length ? ` (${notes.join('; ')})` : ''}`;
   };

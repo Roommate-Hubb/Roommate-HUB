@@ -50,20 +50,16 @@ const FB_TYPE_META = {
 // Toàn bộ Feedback (Nhận xét / Báo lỗi / Đề xuất mới) & Email nhắc đóng tiền, trực nhật sẽ chạy qua đây
 const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbx2ZFCFePqp17JAUg51J28BZB3pW6l0IonaiMfottWlSXodRzF6iMxMB8oPuAnomMZw7Q/exec';
 
-// Mã bí mật xác thực khi gọi Google Apps Script (khớp với Script Property API_SECRET trên Apps Script)
-// Khuyến nghị: không đặt mã thật nếu đẩy repo công khai; chủ phòng có thể nhập mã này trong Cài đặt khi gửi Bot.
+// LƯU Ý: ai mở web cũng xem được mọi thứ trong file này. Đừng ghi mật khẩu, số điện thoại hay Gmail riêng vào đây.
+
+// Mã chung gửi kèm khi gọi Google Apps Script (phải giống thuộc tính API_SECRET trong Script Properties).
+// Mã này chỉ chặn bớt máy quét tự động chứ không giữ bí mật được. Ai được xem, sửa dữ liệu là do máy chủ kiểm tra theo phiên đăng nhập.
 const APPS_SCRIPT_SECRET = 'PhongTro2026@Secret';
 
-// Cấu hình Chủ sở hữu nhận Feedback riêng tư (điền trước khi gửi web cho người khác dùng)
+// Nơi nhận góp ý
 const FEEDBACK_OWNER_CONFIG = {
-  ownerPhone: '',              // VD: '09xxxxxxxx' (để trống = tự nhận tài khoản đầu tiên tạo phòng)
-  ownerEmail: '',              // VD: 'emailcuaban@gmail.com'
-  webhookUrl: APPS_SCRIPT_URL, // Tự động dùng chung 1 URL Apps Script duy nhất ở trên
-  defaultAdminPin: ''          // Mã PIN mở hộp thư trên máy khác (để trống = tự đặt lần đầu trên trình duyệt)
+  webhookUrl: APPS_SCRIPT_URL, // Dùng chung URL Apps Script ở trên: góp ý tự ghi vào Google Sheet của web
+  defaultAdminPin: ''          // Mã PIN mở hộp thư góp ý (để trống = Chủ phòng tự đặt lần đầu)
 };
 
-// Danh sách SĐT / Email Quản trị viên Website được phép xem tab "Quản trị Admin"
-// - Để trống []: tài khoản đầu tiên đăng ký trên thiết bị tự động là Quản trị viên gốc và có thể cấp/thu hồi quyền trực tiếp trong tab Admin.
-// - Nếu điền SĐT hoặc Email vào đây, các tài khoản đó luôn có quyền Quản trị viên gốc.
-const ADMIN_WHITELIST_PHONES = ['0812097193','0942231599','0372009446']; // VD: ['0987654321']
-const ADMIN_WHITELIST_EMAILS = ['anhvutuan19112007@gmail.com']; // VD: ['admin@gmail.com']
+// Quản trị viên của web KHÔNG đặt ở đây mà đặt trong Apps Script, thuộc tính ADMIN_USER_IDS (cách làm có trong README.md).

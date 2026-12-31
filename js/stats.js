@@ -101,7 +101,7 @@ function renderCharts() {
         labels: cLabels,
         datasets: [{
           data: cData,
-          backgroundColor: ['#059669', '#0ea5e9', '#f59e0b', '#8b5cf6', '#f43f5e', '#14b8a6', '#64748b'],
+          backgroundColor: ['#059669', '#0ea5e9', '#f59e0b', '#8b5cf6', '#f43f5e', '#14b8a6', '#64748b', '#a16207', '#db2777', '#4f46e5'],
           borderWidth: 2,
           borderColor: isDark ? '#1e293b' : '#ffffff'
         }]

@@ -100,11 +100,13 @@ function loadRoomsMap() {
   return {};
 }
 
-function saveRoomsMap(map) {
+// quiet: máy chủ đã hoặc sẽ giữ dữ liệu này nên không báo "chưa được lưu", nơi gọi tự báo nếu cần
+function saveRoomsMap(map, { quiet = false } = {}) {
   try {
     localStorage.setItem(ROOMS_STORAGE_KEY, JSON.stringify(map));
     return true;
   } catch (e) {
+    if (quiet) return false;
     const isQuota = e && (e.name === 'QuotaExceededError' || e.code === 22 || e.code === 1014);
     showToast(
       isQuota
@@ -114,6 +116,20 @@ function saveRoomsMap(map) {
     );
     return false;
   }
+}
+
+// Ảnh biên lai chỉ cần tới lúc duyệt xong. Giữ mãi thì bộ nhớ trình duyệt đầy dần rồi không lưu được gì nữa.
+function dropSettledProofImages(room) {
+  (room && Array.isArray(room.expenses) ? room.expenses : []).forEach(exp => {
+    const proofs = exp && exp.paymentProofs && typeof exp.paymentProofs === 'object' ? exp.paymentProofs : {};
+    Object.keys(proofs).forEach(pid => {
+      const p = proofs[pid];
+      if (!p || typeof p !== 'object' || !(p.proofImage || p.image)) return;
+      if (p.status !== 'approved' && p.status !== 'reverted' && !(exp.paidMap && exp.paidMap[pid] === true)) return;
+      p.proofImage = '';
+      if (p.image) p.image = '';
+    });
+  });
 }
 
 function normalizeRoomState(parsed, ownerUser = null) {
@@ -165,12 +181,6 @@ function normalizeRoomState(parsed, ownerUser = null) {
     parsed.feedbackAdmin = { ownerPhone: '', ownerEmail: '', webhookUrl: '', pinHash: '' };
   }
   if (typeof FEEDBACK_OWNER_CONFIG !== 'undefined') {
-    if (FEEDBACK_OWNER_CONFIG.ownerPhone && !parsed.feedbackAdmin.ownerPhone) {
-      parsed.feedbackAdmin.ownerPhone = normalizePhone(FEEDBACK_OWNER_CONFIG.ownerPhone);
-    }
-    if (FEEDBACK_OWNER_CONFIG.ownerEmail && !parsed.feedbackAdmin.ownerEmail) {
-      parsed.feedbackAdmin.ownerEmail = FEEDBACK_OWNER_CONFIG.ownerEmail.trim();
-    }
     if (FEEDBACK_OWNER_CONFIG.webhookUrl && !parsed.feedbackAdmin.webhookUrl) {
       parsed.feedbackAdmin.webhookUrl = FEEDBACK_OWNER_CONFIG.webhookUrl.trim();
     }
@@ -210,6 +220,7 @@ function normalizeRoomState(parsed, ownerUser = null) {
       paidMap: (e.paidMap && typeof e.paidMap === 'object') ? e.paidMap : {},
       paymentProofs: (e.paymentProofs && typeof e.paymentProofs === 'object') ? e.paymentProofs : {}
     }));
+  dropSettledProofImages(parsed);
 
   parsed.quickNotes = parsed.quickNotes
     .filter(n => n && typeof n === 'object')
@@ -317,12 +328,8 @@ function createDefaultState(ownerUser = null, forcedCode = '') {
     roomChatMessages: null,
     feedbacks: [],
     feedbackAdmin: {
-      ownerPhone: (typeof FEEDBACK_OWNER_CONFIG !== 'undefined' && FEEDBACK_OWNER_CONFIG.ownerPhone)
-        ? normalizePhone(FEEDBACK_OWNER_CONFIG.ownerPhone)
-        : (ownerUser ? normalizePhone(ownerUser.phone) : ''),
-      ownerEmail: (typeof FEEDBACK_OWNER_CONFIG !== 'undefined' && FEEDBACK_OWNER_CONFIG.ownerEmail)
-        ? FEEDBACK_OWNER_CONFIG.ownerEmail.trim()
-        : (ownerUser ? (ownerUser.email || '') : ''),
+      ownerPhone: ownerUser ? normalizePhone(ownerUser.phone) : '',
+      ownerEmail: ownerUser ? (ownerUser.email || '') : '',
       webhookUrl: (typeof FEEDBACK_OWNER_CONFIG !== 'undefined' && FEEDBACK_OWNER_CONFIG.webhookUrl)
         ? FEEDBACK_OWNER_CONFIG.webhookUrl.trim()
         : '',
@@ -387,16 +394,21 @@ function getActiveRoomCodeForSync() {
   if (typeof currentUser !== 'undefined' && currentUser && currentUser.roomCode) return String(currentUser.roomCode).toUpperCase();
   return '';
 }
+const pendingWhenFull = new Set(); // bộ nhớ máy đầy đến mức không ghi nổi cờ thì nhớ tạm ở đây tới khi đóng trang
 function markCloudSyncPending(flag, roomCode = getActiveRoomCodeForSync()) {
   if (!roomCode) return;
+  pendingWhenFull.delete(roomCode);
   try {
     const key = `${PENDING_SYNC_KEY}::${roomCode}`;
     if (flag) localStorage.setItem(key, '1');
     else localStorage.removeItem(key);
-  } catch {}
+  } catch {
+    if (flag) pendingWhenFull.add(roomCode);
+  }
 }
 function isCloudSyncFlagged(roomCode = getActiveRoomCodeForSync()) {
   if (!roomCode) return false;
+  if (pendingWhenFull.has(roomCode)) return true;
   try {
     return localStorage.getItem(`${PENDING_SYNC_KEY}::${roomCode}`) === '1';
   } catch {
@@ -643,7 +655,7 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
     state = normalized;
     const rooms = loadRoomsMap();
     rooms[code] = state;
-    saveRoomsMap(rooms);
+    saveRoomsMap(rooms, { quiet: true }); // bản này vừa tải từ máy chủ về, máy đầy thì vẫn không mất
   } finally {
     isApplyingCloudSync = false;
   }
@@ -697,6 +709,10 @@ async function flushCloudRoomSync(opts = {}) {
       } else {
         clearPendingDirty(dirtySnapshot);
         markCloudSyncPending(false);
+        if (onlyOnServer) {
+          onlyOnServer = false;
+          if (typeof showToast === 'function') showToast('Đã gửi xong lên máy chủ. Dữ liệu của bạn đã an toàn.', 'success');
+        }
         // chatRelabeled: máy chủ vừa ghi lại tên người gửi cho tin gửi hộ, cần hiện đúng trên máy này
         if ((res.merged || res.chatRelabeled) && res.room) {
           applyCloudRoomToLocal(res.room, { preserveUiState: true });
@@ -708,7 +724,7 @@ async function flushCloudRoomSync(opts = {}) {
           state.version = Number(res.version);
           const rooms = loadRoomsMap();
           rooms[state.roomCode] = state;
-          saveRoomsMap(rooms);
+          saveRoomsMap(rooms, { quiet: true });
         }
       }
     } else if (res && res.code === 'not_member') {
@@ -885,6 +901,17 @@ function startCloudRoomAutoPull() {
   }
 }
 
+// Đăng xuất hoặc bị xóa khỏi phòng: ngừng tự gửi và tự tải. Thay đổi chưa gửi vẫn nằm trong hàng chờ trên máy.
+function stopCloudRoomAutoSync() {
+  clearTimeout(cloudSyncTimer);
+  clearInterval(cloudPullTimer);
+  cloudSyncTimer = null;
+  cloudPullTimer = null;
+}
+
+// Lần lưu gần nhất không vào được bộ nhớ máy (đầy), dữ liệu đang chờ gửi thẳng lên máy chủ
+let onlyOnServer = false;
+
 function saveState(opts = {}) {
   if (!state) return false;
   if (!state.roomCode) state.roomCode = generateRoomCode();
@@ -892,8 +919,18 @@ function saveState(opts = {}) {
   state.roomCode = code;
   const rooms = loadRoomsMap();
   rooms[code] = state;
-  const ok = saveRoomsMap(rooms);
-  if (ok && !opts.skipCloud && !isApplyingCloudSync) {
+  Object.values(rooms).forEach(dropSettledProofImages); // dọn cả các phòng cũ còn lưu trên máy này
+  const willSync = !opts.skipCloud && !isApplyingCloudSync;
+  // Máy đầy nhưng đang có mạng và máy chủ thì vẫn gửi lên máy chủ, không bỏ thao tác của người dùng
+  const canSendInstead = willSync && !!currentUser && navigator.onLine !== false
+    && typeof getActiveAppsScriptUrl === 'function' && !!getActiveAppsScriptUrl();
+  let ok = saveRoomsMap(rooms, { quiet: canSendInstead });
+  if (!ok && canSendInstead) {
+    if (!onlyOnServer) showToast('Bộ nhớ của máy này đã đầy nên dữ liệu đang được gửi thẳng lên máy chủ. Đừng đóng trang vội. Để máy nhẹ hơn, hãy duyệt các biên lai đang chờ hoặc xóa ảnh nền.', 'error');
+    onlyOnServer = true;
+    ok = true;
+  }
+  if (ok && willSync) {
     localStateSeq += 1;
     roomStateSeq[code] = localStateSeq;
     markCloudSyncPending(true);

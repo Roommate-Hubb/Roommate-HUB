@@ -40,20 +40,18 @@ function formatTimeNow() {
 }
 
 function highlightMentionsHtml(rawText) {
-  let safe = escapeHtml(rawText || '');
-  safe = safe.replace(
-    /(@RoomMateBot\b)/gi,
-    '<span class="rc-mention-pill rc-mention-bot">$1</span>'
-  );
-  (state.members || []).forEach(m => {
-    if (!m.name) return;
-    const escapedName = escapeHtml(m.name);
-    const pat = new RegExp(`(@${escapeRegex(escapedName)})`, 'gi');
-    safe = safe.replace(pat, '<span class="rc-mention-pill">$1</span>');
-  });
-  return safe.replace(/\n/g, '<br>');
+  // Tên dài xét trước và phải khớp trọn chữ, để "@Anh" không bị tô nhầm phần "@An", địa chỉ email cũng không bị tô
+  const names = (state.members || [])
+    .map(m => escapeHtml(String((m && m.name) || '').trim()))
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegex);
+  const pattern = new RegExp(`(^|[^\\p{L}\\p{N}_.])@(${['RoomMateBot', ...names].join('|')})(?![\\p{L}\\p{N}_])`, 'giu');
+  return escapeHtml(rawText || '')
+    .replace(pattern, (all, before, name) =>
+      `${before}<span class="rc-mention-pill${name.toLowerCase() === 'roommatebot' ? ' rc-mention-bot' : ''}">@${name}</span>`)
+    .replace(/\n/g, '<br>');
 }
-
 function buildFundReportSnapshot() {
   const ai = computeAIAnalysis();
   const curM = monthKey(0);
@@ -197,7 +195,10 @@ function pushBotReplyHtml(html) {
   });
 }
 
-async function handleRoomMateBotQuery(rawMessage) {
+async function handleRoomMateBotQuery(rawMessage, scope = getPendingScopeKey()) {
+  // Đổi phòng hoặc đổi tài khoản trong lúc bot đang tìm câu trả lời: bỏ, không ghi tin sang phòng khác
+  const movedAway = () => getPendingScopeKey() !== scope;
+  if (movedAway()) return;
   const cleaned = rawMessage.replace(/@(?:RoomMateBot|Bot)\b/gi, '').trim();
   const q = cleaned.toLowerCase();
 
@@ -224,7 +225,7 @@ async function handleRoomMateBotQuery(rawMessage) {
         return;
       }
       if (parsed) {
-        state.quickNotes.unshift({ id: generateUid('n'), ...parsed });
+        state.quickNotes.unshift({ id: generateUid('n'), ...parsed, createdBy: getMyMemberId() });
         logHistory(`@RoomMateBot lưu Note chi vặt: ${parsed.buyerName} — ${parsed.item} (${fmtVND(parsed.amount)}).`);
         if (!saveState()) {
           state.quickNotes.shift();
@@ -278,6 +279,7 @@ async function handleRoomMateBotQuery(rawMessage) {
         return;
       }
       const ok = typeof sendTodayDutyToBot === 'function' ? await sendTodayDutyToBot(true) : false;
+      if (movedAway()) return;
       const sentName = Array.isArray(ok) ? ok.join(', ') : targetName;
       const allSent = !Array.isArray(ok) || targetName.split(', ').every(n => ok.includes(n));
       pushBotReplyHtml(
@@ -300,13 +302,14 @@ async function handleRoomMateBotQuery(rawMessage) {
       return;
     }
     const ok = typeof sendMonthlyReportToBot === 'function' ? await sendMonthlyReportToBot(true) : false;
+    if (movedAway()) return;
     // Dùng số thư máy chủ đã gửi thật, vì có thể hết hạn mức Gmail giữa chừng
     const sentCount = ok && Number.isFinite(ok.sent) ? ok.sent : countUnpaid;
-    const notSent = ok ? (Number(ok.skippedQuota) || 0) + (Number(ok.failed) || 0) : 0;
+    const notSent = ok ? ['skippedQuota', 'skippedLimit', 'failed'].reduce((s, k) => s + (Number(ok[k]) || 0), 0) : 0;
     pushBotReplyHtml(
       ok
         ? (sentCount
-            ? `Đã gửi thành công Email nhắc đóng tiền (kèm mã QR) tới <b>${sentCount} thành viên</b> có Gmail${notSent ? `, còn <b>${notSent} bạn</b> chưa gửi được (hết hạn mức Gmail hôm nay hoặc địa chỉ lỗi)` : ''}${missingEmailCount ? ` (bỏ qua ${missingEmailCount} bạn chưa gắn Gmail)` : ''}.`
+            ? `Đã gửi thành công Email nhắc đóng tiền (kèm mã QR) tới <b>${sentCount} thành viên</b> có Gmail${notSent ? `, còn <b>${notSent} bạn</b> chưa gửi được (đã đủ số thư hôm nay hoặc địa chỉ lỗi)` : ''}${missingEmailCount ? ` (bỏ qua ${missingEmailCount} bạn chưa gắn Gmail)` : ''}.`
             : (debtList.length
                 ? 'Chưa gửi Email nào vì các bạn còn nợ chưa gắn Gmail. Mình đã đồng bộ báo cáo quỹ lên Google Sheets.'
                 : 'Cả phòng đã đóng đủ (hoặc đang chờ duyệt), mình đã đồng bộ báo cáo quỹ lên Google Sheets!'))
@@ -317,12 +320,17 @@ async function handleRoomMateBotQuery(rawMessage) {
 
   const getRoomChatHistoryForGemini = () => {
     try {
-      return getRoomChatMessages()
-        .filter(m => m && (m.kind === 'text' || m.kind === 'bot_text' || m.type === 'text') && m.text)
+      const isBotMsg = m => !!m.isBot || m.kind === 'bot_text' || m.senderPhone === 'bot';
+      const msgs = getRoomChatMessages()
+        .filter(m => m && (m.kind === 'text' || m.kind === 'bot_text' || m.type === 'text') && m.text);
+      // Câu đang hỏi được gửi riêng ở cuối nên bỏ khỏi phần tin nhắn trước đó
+      const askedAt = msgs.map(m => (isBotMsg(m) ? '' : String(m.text).trim())).lastIndexOf(rawMessage.trim());
+      if (askedAt !== -1) msgs.splice(askedAt, 1);
+      return msgs
         .slice(-4)
         .map(m => ({
-          role: m.senderRole === 'bot' ? 'model' : 'user',
-          text: (m.senderRole === 'bot'
+          role: isBotMsg(m) ? 'model' : 'user',
+          text: (isBotMsg(m)
             ? String(m.text).replace(/<[^>]+>/g, ' ').trim()
             : `${m.senderName || 'TV'}: ${String(m.text).trim()}`).slice(0, 400)
         }));
@@ -335,6 +343,7 @@ async function handleRoomMateBotQuery(rawMessage) {
   if (/(tiết kiệm|tiet kiem|gợi ý|goi y|mẹo|meo)/i.test(q)) {
     if (typeof askGeminiAI === 'function') {
       const apiRes = await askGeminiAI(cleaned, getRoomChatHistoryForGemini());
+      if (movedAway()) return;
       if (apiRes && apiRes.ok && apiRes.html) {
         pushBotReplyHtml(apiRes.html);
         return;
@@ -354,6 +363,7 @@ async function handleRoomMateBotQuery(rawMessage) {
     }
     if (typeof askGeminiAI === 'function') {
       const apiRes = await askGeminiAI(cleaned, getRoomChatHistoryForGemini());
+      if (movedAway()) return;
       if (apiRes && apiRes.ok && apiRes.html) {
         pushBotReplyHtml(apiRes.html);
         return;
@@ -365,7 +375,7 @@ async function handleRoomMateBotQuery(rawMessage) {
   // 5. Lệnh tổng hợp cả tiền + lịch trực
   if (q.includes('tổng hợp') || q.includes('tong hop') || q.includes('báo cáo') || q.includes('bao cao') || q.includes('tình hình')) {
     postFundReportToChat(true);
-    setTimeout(() => postChoresReportToChat(true), 220);
+    setTimeout(() => { if (!movedAway()) postChoresReportToChat(true); }, 220);
     return;
   }
 
@@ -397,6 +407,7 @@ async function handleRoomMateBotQuery(rawMessage) {
   // 9. Các câu hỏi AI còn lại gọi Gemini API + Skill (nếu chưa cấu hình sẽ dùng answerAIChat nội bộ)
   if (typeof askGeminiAI === 'function') {
     const apiRes = await askGeminiAI(cleaned, getRoomChatHistoryForGemini());
+    if (movedAway()) return;
     if (apiRes && apiRes.ok && apiRes.html) {
       pushBotReplyHtml(apiRes.html);
       return;
@@ -410,9 +421,10 @@ async function handleRoomMateBotQuery(rawMessage) {
 
 function triggerRoomChatBotReply(rawMessage) {
   const box = document.getElementById('roomChatMessages');
+  const scope = getPendingScopeKey();
   const reduced = typeof prefersReducedMotion === 'function' && prefersReducedMotion();
   if (!box || reduced) {
-    handleRoomMateBotQuery(rawMessage);
+    handleRoomMateBotQuery(rawMessage, scope);
     return;
   }
   const existingTyping = document.getElementById('rcTypingIndicator');
@@ -437,7 +449,7 @@ function triggerRoomChatBotReply(rawMessage) {
 
   setTimeout(async () => {
     try {
-      await handleRoomMateBotQuery(rawMessage);
+      await handleRoomMateBotQuery(rawMessage, scope);
     } finally {
       const old = document.getElementById('rcTypingIndicator');
       if (old) old.remove();

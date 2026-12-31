@@ -421,9 +421,9 @@ function renderMembersModal() {
       const isMe = isMemberCurrentUser(m);
       const canRemove = !isMe && !isMemberRoomOwner(m) && state.members.length > 1 && (typeof canCurrentUserApproveMembers === 'function' && canCurrentUserApproveMembers());
       if (editingMemberId === m.id && isMe) {
-        const currentGmail = (m.email || (currentUser && currentUser.email) || '').trim().toLowerCase();
+        const currentGmail = ((currentUser && currentUser.email) || m.email || '').trim().toLowerCase();
         return `
-          <form data-edit-member-form="${m.id}" novalidate class="p-3.5 rounded-xl bg-brand-50/70 border border-brand-200 space-y-2.5">
+          <form data-edit-member-form="${m.id}" data-gmail-now="${escapeHtml(currentGmail)}" novalidate class="p-3.5 rounded-xl bg-brand-50/70 border border-brand-200 space-y-2.5">
             <div class="flex items-center justify-between gap-2">
               <p class="text-[11px] font-bold text-brand-800">Chỉnh sửa thông tin tài khoản của bạn</p>
               <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Cần xác thực Gmail</span>
@@ -432,7 +432,7 @@ function renderMembersModal() {
               <input name="name" required type="text" value="${escapeHtml(m.name)}" placeholder="Họ và tên" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
               <input name="phone" type="tel" required value="${escapeHtml(m.phone || '')}" placeholder="Số điện thoại (bắt buộc)" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
             </div>
-            <input name="email" type="email" required value="${escapeHtml(m.email || '')}" placeholder="Gmail của bạn (bắt buộc để nhận mã OTP)" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
+            <input name="email" type="email" required value="${escapeHtml(currentGmail)}" placeholder="Gmail của bạn (bắt buộc để nhận mã OTP)" class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
             <div class="p-2.5 rounded-xl bg-white border border-brand-200/80 space-y-2">
               <p class="text-[11px] text-slate-600 leading-relaxed">
                 ${currentGmail
@@ -442,6 +442,15 @@ function renderMembersModal() {
               <div class="flex gap-2">
                 <input name="otpCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="Nhập mã OTP 6 số từ Gmail" class="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-brand-500" />
                 <button type="button" data-send-edit-otp="${m.id}" class="shrink-0 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-[11px] font-semibold hover:bg-brand-100 transition">Gửi mã OTP</button>
+              </div>
+            </div>
+            <div data-new-email-box class="hidden p-2.5 rounded-xl bg-white border border-brand-200/80 space-y-2">
+              <p class="text-[11px] text-slate-600 leading-relaxed">
+                Bạn đang đổi Gmail nên cần thêm một mã nữa, gửi tới Gmail mới: <strong data-new-email-text class="text-slate-900 break-all"></strong>
+              </p>
+              <div class="flex flex-wrap gap-2">
+                <input name="newEmailOtp" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="Nhập mã 6 số" class="flex-1 min-w-[150px] px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                <button type="button" data-send-new-email-otp class="shrink-0 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-[11px] font-semibold hover:bg-brand-100 transition">Gửi mã tới Gmail mới</button>
               </div>
             </div>
             <div class="flex justify-end gap-2 pt-1">
@@ -583,7 +592,7 @@ function renderMembersModal() {
         return;
       }
       const form = btn.closest('form');
-      const existingEmail = (m.email || (currentUser && currentUser.email) || '').trim().toLowerCase();
+      const existingEmail = ((currentUser && currentUser.email) || m.email || '').trim().toLowerCase();
       const typedEmail = form && form.elements.email ? form.elements.email.value.trim().toLowerCase() : '';
       const targetEmail = existingEmail || typedEmail;
       if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(targetEmail)) {
@@ -612,6 +621,40 @@ function renderMembersModal() {
   });
 
   container.querySelectorAll('[data-edit-member-form]').forEach(form => {
+    // Đổi sang Gmail khác thì phải xác minh cả Gmail mới (máy chủ cũng kiểm tra lại).
+    // askNewEmail: máy chủ báo Gmail của tài khoản khác với Gmail đang hiện trên máy này.
+    const needsNewEmailCode = () => {
+      const typed = form.elements.email.value.trim().toLowerCase();
+      const now = form.dataset.gmailNow;
+      return !!typed && ((!!now && typed !== now) || form.dataset.askNewEmail === '1');
+    };
+    const updateNewEmailBox = () => {
+      form.querySelector('[data-new-email-box]').classList.toggle('hidden', !needsNewEmailCode());
+      form.querySelector('[data-new-email-text]').textContent = form.elements.email.value.trim();
+    };
+    form.elements.email.oninput = updateNewEmailBox;
+    const sendNewBtn = form.querySelector('[data-send-new-email-otp]');
+    sendNewBtn.onclick = async () => {
+      const check = inspectEmailAddress(form.elements.email.value.trim());
+      if (!check.valid) {
+        showToast(check.suggestion ? `${check.message} Ý bạn là ${check.suggestion}?` : check.message, 'error');
+        return;
+      }
+      sendNewBtn.disabled = true;
+      sendNewBtn.textContent = 'Đang gửi...';
+      const resp = await callEmailOtpApi({
+        event: 'send_email_otp',
+        email: check.normalized,
+        requireAuth: true,
+        sessionToken: (currentUser && currentUser.sessionToken) || '',
+        purpose: 'Xác thực chỉnh sửa thông tin tài khoản RoomMate Hub'
+      });
+      sendNewBtn.disabled = false;
+      sendNewBtn.textContent = 'Gửi lại mã';
+      if (resp.ok) showToast(`Đã gửi mã 6 số tới Gmail mới ${check.normalized}. Hãy mở hộp thư đó để lấy mã!`, 'success');
+      else showToast(resp.error || 'Không gửi được mã tới Gmail mới.', 'error');
+    };
+
     form.onsubmit = async (e) => {
       e.preventDefault();
       const mid = form.dataset.editMemberForm;
@@ -673,12 +716,31 @@ function renderMembersModal() {
         if (form.elements.otpCode) form.elements.otpCode.focus();
         return;
       }
+      // Mã của Gmail mới chỉ cần đúng một lần: nếu mã của Gmail cũ sai thì lần bấm sau không phải nhập lại
+      const askNewCode = needsNewEmailCode();
+      const newEmailCode = form.elements.newEmailOtp.value.replace(/\s/g, '');
+      let emailProof = askNewCode && form.dataset.proofEmail === normalizedNewEmail ? (form.dataset.emailProof || '') : '';
+      if (askNewCode && !emailProof && !/^\d{6}$/.test(newEmailCode)) {
+        showToast('Bạn đang đổi Gmail: hãy bấm "Gửi mã tới Gmail mới" rồi nhập mã 6 số nhận được ở Gmail mới.', 'error');
+        form.elements.newEmailOtp.focus();
+        return;
+      }
 
       const submitBtn = form.querySelector('button[type="submit"]');
       const origBtn = submitBtn ? submitBtn.textContent : '';
       if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Đang xác thực...'; }
       let cloudUpd = null;
       try {
+        if (askNewCode && !emailProof) {
+          const checked = await callEmailOtpApi({ event: 'verify_email_otp', email: normalizedNewEmail, code: newEmailCode });
+          if (!checked.ok || !checked.verified) {
+            showToast(`Mã của Gmail mới: ${checked.error || 'không đúng hoặc đã hết hạn.'}`, 'error');
+            return;
+          }
+          emailProof = checked.emailProof || '';
+          form.dataset.proofEmail = normalizedNewEmail;
+          form.dataset.emailProof = emailProof;
+        }
         cloudUpd = await callCloudAuthApi({
           event: 'update_user_profile',
           userId: (currentUser && currentUser.id) || m.userId || '',
@@ -687,9 +749,15 @@ function renderMembersModal() {
           phone: newPhone,
           email: normalizedNewEmail,
           otpEmail: otpTargetEmail,
-          otpCode: otpCode
+          otpCode: otpCode,
+          emailProof
         });
         if (!cloudUpd || !cloudUpd.ok) {
+          if (cloudUpd && cloudUpd.code === 'new_email_not_verified') {
+            form.dataset.askNewEmail = '1';
+            form.dataset.emailProof = '';
+            updateNewEmailBox();
+          }
           showToast((cloudUpd && cloudUpd.error) || 'Mã OTP không đúng hoặc không thể xác thực.', 'error');
           return;
         }
@@ -699,11 +767,8 @@ function renderMembersModal() {
 
       if (isMe && currentUser) {
         if (newPhone !== oldPhone) {
-          const dupAcc = accounts.find(a => normalizePhone(a.phone) === newPhone && a.id !== currentUser.id);
-          if (dupAcc) {
-            showToast('Số điện thoại mới đã được tài khoản khác sử dụng.', 'error');
-            return;
-          }
+          // Máy chủ đã kiểm tra trùng số và đổi xong. Tài khoản khác mang số này trên máy chỉ là bản ghi cũ còn sót.
+          accounts = accounts.filter(a => a.id === currentUser.id || normalizePhone(a.phone) !== newPhone);
         }
         m.userId = currentUser.id || m.userId || '';
         currentUser.name = newName;
@@ -716,8 +781,8 @@ function renderMembersModal() {
           acc.name = newName;
           acc.phone = newPhone;
           acc.email = normalizedNewEmail;
-          saveAccounts(accounts);
         }
+        saveAccounts(accounts);
         if (state.feedbackAdmin) {
           if (!state.feedbackAdmin.ownerPhone || normalizePhone(state.feedbackAdmin.ownerPhone) === oldPhone) {
             state.feedbackAdmin.ownerPhone = newPhone;
@@ -850,7 +915,7 @@ function renderTasksModal() {
         task.daysOfWeek = [...cur, d];
       }
       if (typeof markRoomDirty === 'function') markRoomDirty('taskIds', task.id);
-      if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange(true);
+      if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange();
       saveState();
       renderTasksModal();
       renderAll();
@@ -865,7 +930,7 @@ function renderTasksModal() {
       if (!window.confirm(`Xóa công việc trực nhật "${task.name}"? (Các ngày đã hoàn thành vẫn được giữ nguyên)`)) return;
       if (typeof trackDeletedRoomItem === 'function') trackDeletedRoomItem(task.id);
       state.tasks = state.tasks.filter(t => t.id !== btn.dataset.removeTask);
-      if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange(true);
+      if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange();
       saveState();
       renderTasksModal();
       renderAll();
@@ -1271,7 +1336,7 @@ function initModalEvents() {
       return;
     }
     state.tasks.push({ id: generateUid('t'), name, weight, daysOfWeek });
-    if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange(true);
+    if (typeof syncScheduleAfterChange === 'function') syncScheduleAfterChange();
     if (!saveState()) {
       state.tasks.pop();
       return;

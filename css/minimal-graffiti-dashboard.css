@@ -237,7 +237,7 @@ body:not(.auth-locked) #tab-dashboard .hero-duty-card p {
   color: #f8fafc !important;
 }
 
-body:not(.auth-locked) #tab-dashboard .hero-duty-card #dashRemindZaloBtn,
+body:not(.auth-locked) #tab-dashboard .hero-duty-card [data-dash-remind],
 body:not(.auth-locked) #tab-dashboard .hero-duty-card #dashGoChoresBtn {
   background: #ffffff !important;
   color: #0f766e !important;

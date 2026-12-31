@@ -27,11 +27,24 @@ Dự án đã được cấu hình sẵn kết nối Google Sheets & Gmail. Bạ
 
 Mỗi khi chỉnh sửa `google-apps-script/Code.gs`, dán đè lên Google Apps Script rồi chọn **Deploy → Manage deployments → Edit → Version: New version → Deploy** (quyền **Anyone / Bất kỳ ai**).
 
+**Khi lên bản v56:**
+
+- Làm đúng thứ tự: đặt `ADMIN_USER_IDS` (xem mục dưới) → dán `Code.gs` mới và triển khai phiên bản mới → đăng web mới. Chưa đặt `ADMIN_USER_IDS` thì **không ai** thấy tab Quản trị.
+- Số điện thoại, Gmail quản trị viên không còn ghi trong `js/config.js`, vì ai mở web cũng xem được file này.
+- Biên lai chỉ nhận ảnh. Biên lai PDF thì mở ra, chụp màn hình rồi gửi ảnh đó.
+- Nếu bạn lên thẳng từ bản v54 trở về trước và lưu dữ liệu bằng Google Sheets (không dùng Supabase): mọi người phải **đăng nhập lại một lần**, vì bản mới tự tạo khóa bảo mật riêng `SESSION_SECRET` trong Script Properties. Đừng xóa hay gửi giá trị này cho ai.
+- Trang tính `Rooms` có thể có thêm cột từ cột I trở đi khi phòng có nhiều dữ liệu. Đừng sửa hay xóa các cột đó.
+- Ảnh biên lai được xóa sau khi khoản đó được duyệt, kể cả các khoản đã duyệt từ trước. Cần giữ ảnh nào thì tải về trước khi cập nhật.
+- Email nhắc tới người **chưa có tài khoản trong phòng** bị giới hạn 10 thư mỗi ngày cho một phòng. Người đã đăng ký và vào phòng thì không bị giới hạn này.
+- Trợ lý AI không trả lời: xem lý do trong Apps Script → **Executions**.
+
 ---
 
-## Xóa tài khoản người dùng (tab Quản trị Admin)
+## Quản trị viên và xóa tài khoản người dùng
 
-1. **Làm một lần:** vào Apps Script → **Project Settings → Script Properties**, thêm `ADMIN_USER_IDS` với giá trị là mã tài khoản của bạn. Chưa biết mã thì cứ bấm xóa thử một số bất kỳ, web sẽ báo chưa có quyền và ghi sẵn mã để bạn chép. Nhiều quản trị viên thì ngăn cách bằng dấu phẩy.
+Ai là quản trị viên do thuộc tính `ADMIN_USER_IDS` trong Apps Script quyết định. Người có mã trong đó thấy tab Quản trị trên mọi máy sau khi đăng nhập, người khác thì không.
+
+1. **Làm một lần:** lấy mã tài khoản của bạn. Dùng Google Sheets thì mở trang tính `Users`, tìm dòng có số điện thoại của bạn, mã nằm ở **cột đầu tiên**. Dùng Supabase thì mở bảng `rm_users`, mã nằm ở cột `id`. Sau đó vào Apps Script → **Project Settings → Script Properties**, thêm `ADMIN_USER_IDS` với giá trị là mã đó rồi bấm Save. Muốn thêm người khác thì vào tab Quản trị, mục **Thêm quản trị viên**, để chép mã của họ; các mã ngăn cách bằng dấu phẩy.
 2. Mở tab **Quản trị Admin** → **Xóa tài khoản người dùng** → nhập số điện thoại → **Xóa tài khoản**.
 3. Kiểm tra tên, Gmail, phòng trong hộp hỏi lại rồi bấm **Có, xóa tài khoản**.
 

@@ -2,6 +2,8 @@
    fund.js - Quản lý Quỹ phòng định kỳ, Quỹ chủ phòng, Thanh toán QR kèm biên lai & Note chi vặt AI
    ========================================================================== */
 
+const PROOF_IMAGE_NAME = /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i;
+
 function computeMemberStats(monthFilter = 'all') {
   const stats = {};
   state.members.forEach(m => {
@@ -400,7 +402,7 @@ function handleAddSmartNote(inputEl) {
     if (typeof triggerShake === 'function') triggerShake(inputEl);
     return;
   }
-  const newNote = { id: generateUid('n'), ...parsed };
+  const newNote = { id: generateUid('n'), ...parsed, createdBy: getMyMemberId() };
   state.quickNotes.unshift(newNote);
   logHistory(`Note chi vặt: ${parsed.buyerName} — ${parsed.item} (${fmtVND(parsed.amount)}).`);
   if (!saveState()) {
@@ -810,11 +812,16 @@ function renderNotes() {
     }</p>`;
     return;
   }
+  // Ghi giúp người khác thì hiện tên người ghi, để người mua biết mà kiểm tra
+  const writerText = n => {
+    const writer = n.createdBy && n.createdBy !== n.buyerId ? getMember(n.createdBy) : null;
+    return writer && writer.id ? ` • ${escapeHtml(writer.name)} ghi` : '';
+  };
   listEl.innerHTML = visibleNotes.map(n => `
     <div class="px-4 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition" data-fx-key="n:${escapeHtml(n.id)}">
       <div class="min-w-0">
         <p class="text-xs font-bold text-slate-900 truncate">${escapeHtml(resolveNoteBuyerName(n))} — ${escapeHtml(n.item)}</p>
-        <p class="text-[11px] text-slate-500 mt-0.5">${fmtDateVN(n.date)}${n.raw ? ` • "${escapeHtml(n.raw)}"` : ''}</p>
+        <p class="text-[11px] text-slate-500 mt-0.5">${fmtDateVN(n.date)}${writerText(n)}${n.raw ? ` • "${escapeHtml(n.raw)}"` : ''}</p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <span class="text-xs font-extrabold text-brand-700">${fmtVND(n.amount)}</span>
@@ -827,8 +834,8 @@ function renderNotes() {
     btn.onclick = () => {
       const note = state.quickNotes.find(x => x.id === btn.dataset.delNote);
       if (!note) return;
-      if (!canCurrentUserApproveMembers() && !isMemberCurrentUser(getMember(note.buyerId))) {
-        showToast('Bạn chỉ xóa được note của mình. Hãy nhờ Chủ phòng hoặc Phó phòng xóa giúp.', 'error');
+      if (!canCurrentUserApproveMembers() && ![note.buyerId, note.createdBy].some(id => isMemberCurrentUser(getMember(id)))) {
+        showToast('Bạn chỉ xóa được note do mình mua hoặc mình ghi. Hãy nhờ Chủ phòng hoặc Phó phòng xóa giúp.', 'error');
         return;
       }
       if (!window.confirm(`Xóa ghi chú chi vặt "${note.item}" (${fmtVND(note.amount)})?`)) return;
@@ -852,9 +859,10 @@ function openPayQrModal(expId, debtorId) {
   const canVerify = canCurrentUserVerifyExpense(exp);
 
   // Draft attachment state for this modal session
-  let draftProofImage = existingProof ? (existingProof.proofImage || '') : '';
-  let draftProofFileName = existingProof ? (existingProof.proofFileName || '') : '';
-  let draftProofFileSize = existingProof ? (existingProof.proofFileSize || 0) : 0;
+  const reusableProof = existingProof && existingProof.status !== 'reverted' ? existingProof : null; // hoàn tác thì ảnh cũ đã xóa, phải đính kèm lại
+  let draftProofImage = reusableProof ? (reusableProof.proofImage || '') : '';
+  let draftProofFileName = draftProofImage ? (reusableProof.proofFileName || '') : '';
+  let draftProofFileSize = draftProofImage ? (reusableProof.proofFileSize || 0) : 0;
 
   let statusBannerHtml = '';
   if (status === 'paid') {
@@ -907,7 +915,10 @@ function openPayQrModal(expId, debtorId) {
                 <i data-lucide="file-text" class="w-4 h-4 text-brand-600 shrink-0"></i>
                 <span class="truncate font-medium">${escapeHtml(existingProof.proofFileName)}</span>
                 ${existingProof.proofFileSize ? `<span class="text-[10px] text-slate-400 shrink-0">(${Math.max(1, Math.round(existingProof.proofFileSize / 1024))} KB)</span>` : ''}
-              </div>`
+              </div>
+              ${PROOF_IMAGE_NAME.test(existingProof.proofFileName)
+                ? (status === 'paid' || existingProof.status === 'reverted' ? '<p class="text-[10px] text-slate-400">Ảnh đã được xóa sau khi duyệt xong để máy của cả phòng không bị đầy.</p>' : '')
+                : '<p class="text-[11px] text-amber-700">Web chỉ lưu được tên của tệp này, không lưu nội dung. Muốn xem biên lai thì nhờ người gửi chụp màn hình rồi gửi lại ảnh.</p>'}`
             : ''}
       </div>
     `
@@ -917,6 +928,7 @@ function openPayQrModal(expId, debtorId) {
     ? `
       <div class="p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2.5">
         <p class="text-xs font-bold text-amber-900">Xác nhận của chủ phòng / người nhận tiền</p>
+        ${existingProof && existingProof.proofImage ? '<p class="text-[11px] text-amber-800">Xác nhận xong, ảnh biên lai sẽ được xóa khỏi web để máy không bị đầy. Nếu cần giữ, hãy chụp màn hình trước.</p>' : ''}
         <input id="rejectReasonInput" type="text" placeholder="Ghi chú nếu từ chối (VD: Chưa thấy tiền vào TK...)" class="w-full px-3 py-2 rounded-xl border border-amber-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-400" />
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <button type="button" id="approveTransferBtn" class="btn-primary py-2.5 px-3 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5">
@@ -988,13 +1000,13 @@ function openPayQrModal(expId, debtorId) {
             <textarea id="payTransferNote" rows="2" placeholder="VD: Em vừa CK Vietcombank lúc 18:30, mã GD 123456..." class="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-brand-500">${escapeHtml(existingProof && existingProof.note ? existingProof.note : '')}</textarea>
           </div>
           <div>
-            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Đính kèm ảnh chụp biên lai hoặc tệp (JPG/PNG/PDF)</label>
-            <input id="payProofFileInput" type="file" accept="image/*,.pdf,.doc,.docx" class="hidden" />
+            <label class="block text-[11px] font-semibold text-slate-600 mb-1">Đính kèm ảnh chụp biên lai</label>
+            <input id="payProofFileInput" type="file" accept="image/*" class="hidden" />
             <div class="flex flex-wrap items-center gap-2">
               <button type="button" id="pickPayProofBtn" class="px-3 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 inline-flex items-center gap-1.5">
-                <i data-lucide="image-plus" class="w-3.5 h-3.5"></i> Chọn ảnh chụp / tệp biên lai
+                <i data-lucide="image-plus" class="w-3.5 h-3.5"></i> Chọn ảnh biên lai
               </button>
-              <button type="button" id="clearPayProofBtn" class="${draftProofImage || draftProofFileName ? '' : 'hidden'} px-2.5 py-2 rounded-xl text-rose-600 hover:bg-rose-50 text-xs font-semibold">Xóa tệp</button>
+              <button type="button" id="clearPayProofBtn" class="${draftProofImage ? '' : 'hidden'} px-2.5 py-2 rounded-xl text-rose-600 hover:bg-rose-50 text-xs font-semibold">Xóa ảnh</button>
             </div>
             <div id="payProofPreviewBox" class="mt-2"></div>
           </div>
@@ -1023,7 +1035,7 @@ function openPayQrModal(expId, debtorId) {
     const box = document.getElementById('payProofPreviewBox');
     const clrBtn = document.getElementById('clearPayProofBtn');
     if (!box) return;
-    if (clrBtn) clrBtn.classList.toggle('hidden', !(draftProofImage || draftProofFileName));
+    if (clrBtn) clrBtn.classList.toggle('hidden', !draftProofImage);
     if (draftProofImage) {
       box.innerHTML = `
         <div class="flex items-center gap-3 p-2 rounded-xl bg-white border border-slate-200">
@@ -1032,13 +1044,6 @@ function openPayQrModal(expId, debtorId) {
             <p class="text-xs font-semibold text-slate-800 truncate">${escapeHtml(draftProofFileName || 'anh-bien-lai.jpg')}</p>
             <p class="text-[11px] text-emerald-700">Đã nén & sẵn sàng gửi chủ phòng</p>
           </div>
-        </div>`;
-    } else if (draftProofFileName) {
-      box.innerHTML = `
-        <div class="flex items-center gap-2 p-2.5 rounded-xl bg-white border border-slate-200 text-xs">
-          <i data-lucide="file-text" class="w-4 h-4 text-brand-600 shrink-0"></i>
-          <span class="truncate font-medium text-slate-800">${escapeHtml(draftProofFileName)}</span>
-          ${draftProofFileSize ? `<span class="text-[10px] text-slate-400 shrink-0">(${Math.max(1, Math.round(draftProofFileSize / 1024))} KB)</span>` : ''}
         </div>`;
     } else {
       box.innerHTML = '';
@@ -1072,38 +1077,31 @@ function openPayQrModal(expId, debtorId) {
   if (pickProofBtn && proofInput) {
     pickProofBtn.onclick = () => proofInput.click();
     proofInput.onchange = async (ev) => {
-      const file = ev.target.files?.[0];
-      if (!file) return;
-      if (file.type && file.type.startsWith('image/')) {
-        try {
-          const compressed = typeof compressImageFile === 'function'
-            ? await compressImageFile(file, { maxDim: 720, maxOutputKB: 180, maxInputMB: 12 })
-            : null;
-          if (!compressed) throw new Error('Không thể nén ảnh biên lai.');
-          draftProofImage = compressed;
-          draftProofFileName = file.name || 'bien-lai.jpg';
-          draftProofFileSize = file.size || 0;
-          renderProofDraftPreview();
-          showToast('Đã đính kèm ảnh chụp biên lai!', 'success');
-        } catch (err) {
-          showToast(err && err.message ? err.message : 'Không đọc được ảnh biên lai.', 'error');
-        }
-      } else {
-        if (file.size > 15 * 1024 * 1024) {
-          showToast('Tệp đính kèm vượt quá 15MB.', 'error');
-          ev.target.value = '';
-          return;
-        }
-        draftProofImage = '';
-        draftProofFileName = file.name || 'bien-lai.pdf';
+      const picked = ev.target.files?.[0];
+      if (!picked) return;
+      // Một số máy Android không cho biết loại tệp: dựa vào đuôi tên
+      const file = !picked.type && PROOF_IMAGE_NAME.test(picked.name) ? new File([picked], picked.name, { type: 'image/jpeg' }) : picked;
+      if (!file.type.startsWith('image/')) {
+        showToast('Web chỉ lưu được ảnh. Biên lai là PDF thì bạn mở ra, chụp màn hình rồi chọn ảnh đó.', 'error');
+        ev.target.value = '';
+        return;
+      }
+      try {
+        const compressed = typeof compressImageFile === 'function'
+          ? await compressImageFile(file, { maxDim: 720, maxOutputKB: 180, maxInputMB: 12 })
+          : null;
+        if (!compressed) throw new Error('Không thể nén ảnh biên lai.');
+        draftProofImage = compressed;
+        draftProofFileName = file.name || 'bien-lai.jpg';
         draftProofFileSize = file.size || 0;
         renderProofDraftPreview();
-        showToast(`Đã đính kèm tệp "${draftProofFileName}".`, 'success');
+        showToast('Đã đính kèm ảnh chụp biên lai!', 'success');
+      } catch (err) {
+        showToast(err && err.message ? err.message : 'Không đọc được ảnh biên lai.', 'error');
       }
       ev.target.value = '';
     };
   }
-
   if (clearProofBtn) {
     clearProofBtn.onclick = () => {
       draftProofImage = '';
@@ -1129,8 +1127,8 @@ function openPayQrModal(expId, debtorId) {
         return;
       }
       const noteText = (document.getElementById('payTransferNote')?.value || '').trim();
-      if (!noteText && !draftProofImage && !draftProofFileName) {
-        showToast('Hãy đính kèm ảnh chụp biên lai/file hoặc ghi chú chuyển khoản trước khi gửi.', 'error');
+      if (!noteText && !draftProofImage) {
+        showToast('Hãy đính kèm ảnh chụp biên lai hoặc ghi chú chuyển khoản trước khi gửi.', 'error');
         return;
       }
       if (!liveExp.paidMap) liveExp.paidMap = {};
@@ -1343,7 +1341,7 @@ function initFundEvents() {
       showToast(`Số tiền phải từ 1đ đến ${fmtVND(MAX_AMOUNT_VND)} (tối đa 1 tỷ VNĐ).`, 'error');
       return;
     }
-    state.quickNotes.unshift({ id: generateUid('n'), buyerId, buyerName, item, amount, date: isoDate(0), raw: '' });
+    state.quickNotes.unshift({ id: generateUid('n'), buyerId, buyerName, item, amount, date: isoDate(0), raw: '', createdBy: getMyMemberId() });
     logHistory(`Note chi vặt: ${buyerName} — ${item} (${fmtVND(amount)}).`);
     if (!saveState()) {
       state.quickNotes.shift();

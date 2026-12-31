@@ -262,10 +262,6 @@ function inspectEmailAddress(raw, opts = {}) {
   };
 }
 
-function isValidEmail(email) {
-  return inspectEmailAddress(email).valid;
-}
-
 function renderFieldFeedback(elId, result, opts = {}) {
   const el = typeof elId === 'string' ? document.getElementById(elId) : elId;
   if (!el) return;

@@ -84,8 +84,15 @@ function renderDashboard() {
   if (typeof animateDashboardKPIs === 'function') animateDashboardKPIs();
 
   if (todayItem && todayMember && todayMember.id) {
-    const phone = normalizePhone(todayMember.phone);
-    const msg = buildIndividualDutyMessage(todayItem);
+    // Chỉ nhắc người còn việc chưa xong, một người nhiều việc thì gộp vào một lời nhắc
+    const remindList = [];
+    todayItems.filter(it => !it.done).forEach(it => {
+      const member = getMember(it.memberId);
+      if (!member.id) return;
+      const row = remindList.find(r => r.member.id === member.id);
+      if (row) row.item = { ...row.item, taskName: `${row.item.taskName}, ${it.taskName}` };
+      else remindList.push({ member, item: it });
+    });
     document.getElementById('todayDutySummary').innerHTML = `
       ${todayItems.length <= 1 ? `
       <div class="flex items-center gap-3.5 mt-1">
@@ -120,21 +127,25 @@ function renderDashboard() {
       </div>
     `;
     document.getElementById('todayDutyActions').innerHTML = `
-      <button id="dashRemindZaloBtn" class="px-4 py-2.5 rounded-xl bg-white text-brand-800 text-xs font-bold hover:bg-brand-50 transition inline-flex items-center justify-center gap-1.5 shadow-md">
-        <i data-lucide="send" class="w-3.5 h-3.5"></i> Nhắn Zalo nhắc
-      </button>
+      ${remindList.map((r, i) => `<button type="button" data-dash-remind="${i}" class="px-4 py-2.5 rounded-xl bg-white text-brand-800 text-xs font-bold hover:bg-brand-50 transition inline-flex items-center justify-center gap-1.5 shadow-md">
+        <i data-lucide="send" class="w-3.5 h-3.5 shrink-0"></i> ${remindList.length === 1 ? 'Nhắn Zalo nhắc' : `<span class="truncate max-w-[10rem]">Nhắc ${escapeHtml(r.member.name)}</span>`}
+      </button>`).join('')}
       <button id="dashToggleDoneBtn" class="px-4 py-2.5 rounded-xl bg-white/15 border border-white/25 text-white text-xs font-semibold hover:bg-white/25 transition inline-flex items-center justify-center gap-1.5 backdrop-blur-sm">
         <i data-lucide="${allTodayDone ? 'rotate-ccw' : 'check-circle-2'}" class="w-3.5 h-3.5"></i> ${allTodayDone ? 'Hoàn tác' : 'Xác nhận xong'}
       </button>
     `;
-    document.getElementById('dashRemindZaloBtn').onclick = () => {
-      copyText(msg, `Đã sao chép lời nhắc cho ${todayMember.name}!`);
-      if (phone) {
-        window.open(`https://zalo.me/${phone}`, '_blank', 'noopener');
-      } else {
-        showToast(`${todayMember.name} chưa có số điện thoại Zalo. Hãy cập nhật trong mục Thành viên.`, 'error');
-      }
-    };
+    document.querySelectorAll('[data-dash-remind]').forEach(btn => {
+      btn.onclick = () => {
+        const { member, item } = remindList[Number(btn.dataset.dashRemind)];
+        const phone = normalizePhone(member.phone);
+        copyText(buildIndividualDutyMessage(item), `Đã sao chép lời nhắc cho ${member.name}!`);
+        if (phone) {
+          window.open(`https://zalo.me/${phone}`, '_blank', 'noopener');
+        } else {
+          showToast(`${member.name} chưa có số điện thoại Zalo. Hãy cập nhật trong mục Thành viên.`, 'error');
+        }
+      };
+    });
     document.querySelectorAll('[data-dash-toggle-chore]').forEach(btn => {
       btn.onclick = (ev) => {
         const it = state.schedule.find(s => s.id === btn.dataset.dashToggleChore);

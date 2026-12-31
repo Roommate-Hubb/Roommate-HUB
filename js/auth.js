@@ -499,7 +499,10 @@ function initAuthEvents() {
   initPasswordToggles();
 
   document.querySelectorAll('.auth-tab-btn').forEach(btn => {
-    btn.onclick = () => switchAuthMode(btn.dataset.authMode);
+    btn.onclick = () => {
+      if (btn.dataset.authMode !== 'register') cancelReRegister();
+      switchAuthMode(btn.dataset.authMode);
+    };
   });
 
   const regPwInput = document.getElementById('regPassword');
@@ -641,6 +644,16 @@ function initAuthEvents() {
   }
   updateRegEmailLive();
 
+  // Bỏ dở việc tạo lại tài khoản: không để tên, số và mật khẩu của người đó nằm sẵn trong ô cho người dùng máy sau
+  const cancelReRegister = () => {
+    if (!reRegisterAccount) return;
+    reRegisterAccount = null;
+    document.getElementById('registerForm').reset();
+    updatePasswordRulesUI('');
+    updateRegPhoneLive();
+    updateRegEmailLive();
+  };
+
   // Đúng mật khẩu nhưng tài khoản chỉ còn trên máy này: tạo lại trên máy chủ cũng phải xác minh Gmail
   const startReRegister = (found, pass) => {
     reRegisterAccount = found;
@@ -774,7 +787,7 @@ function initAuthEvents() {
             // Máy này chưa có bản lưu của phòng: dừng lại, KHÔNG để loadStateForUser tạo phòng trống
             currentUser = null;
             saveSession(null);
-            showToast('Đúng mật khẩu nhưng chưa tải được dữ liệu phòng. Hãy kiểm tra mạng rồi bấm Đăng nhập lại.', 'error');
+            showToast(`Đúng mật khẩu nhưng chưa tải được dữ liệu phòng. ${roomRes && roomRes.code === 'room_data_broken' ? roomRes.error : 'Hãy kiểm tra mạng rồi bấm Đăng nhập lại.'}`, 'error');
             return;
           }
         }
@@ -1079,7 +1092,9 @@ function initAuthEvents() {
       passwordHash: newHash,
       passwordSalt: salt
     });
-    if (!resetResp || !resetResp.ok) {
+    // Web chưa gắn máy chủ: đã đối chiếu đúng Email ở trên nên đổi mật khẩu ngay trên máy này
+    const localOnly = !!(resetResp && resetResp.unconfigured) && !pendingResetNeedsOtp;
+    if (!localOnly && (!resetResp || !resetResp.ok)) {
       const errMsg = resetResp && resetResp.offline
         ? 'Cần có kết nối mạng để xác thực mã OTP Gmail trên máy chủ trước khi đặt lại mật khẩu.'
         : ((resetResp && resetResp.error) || 'Mã OTP Gmail không hợp lệ hoặc đã hết hạn.');
@@ -1156,6 +1171,7 @@ function handleRemovedFromRoom(reasonMsg) {
   saveSession(currentUser);
   state = createDefaultState(currentUser, newCode);
   saveState();
+  if (typeof startCloudRoomAutoPull === 'function') startCloudRoomAutoPull(); // phòng mới cũng cần tự đồng bộ
   if (typeof renderAll === 'function') renderAll();
 }
 

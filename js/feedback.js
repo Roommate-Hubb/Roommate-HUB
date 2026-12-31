@@ -8,6 +8,7 @@ let fbSelectedRating = 5;
 let fbFilter = 'all';
 let fbAdminUnlocked = false;
 let fbShowReceiverConfig = false;
+let fbResult = null; // góp ý vừa gửi và phòng, người đã gửi nó; giữ lại để bấm "Gửi lại"
 
 function hashFeedbackPinLegacy(pin) {
   const str = 'rmhub_fb_salt::' + String(pin || '').trim();
@@ -39,12 +40,10 @@ function getFeedbackAdminConfig() {
     state.feedbackAdmin = { ownerPhone: '', ownerEmail: '', webhookUrl: '', pinHash: '' };
   }
   const cfg = (typeof FEEDBACK_OWNER_CONFIG !== 'undefined') ? FEEDBACK_OWNER_CONFIG : {};
-  const ownerPhone = normalizePhone(cfg.ownerPhone || state.feedbackAdmin.ownerPhone || '');
-  const ownerEmail = (state.feedbackAdmin.ownerEmail || cfg.ownerEmail || '').trim();
   const fixedUrl = (typeof APPS_SCRIPT_URL !== 'undefined' ? APPS_SCRIPT_URL : '').trim();
   const webhookUrl = (fixedUrl || cfg.webhookUrl || state.feedbackAdmin.webhookUrl || '').trim();
   const pinHash = state.feedbackAdmin.pinHash || (cfg.defaultAdminPin ? hashFeedbackPin(cfg.defaultAdminPin) : '');
-  return { ownerPhone, ownerEmail, webhookUrl, pinHash };
+  return { webhookUrl, pinHash };
 }
 
 function isCurrentUserFeedbackOwner() {
@@ -85,7 +84,7 @@ function renderFeedbackDeliveryBadge() {
   if (!badge) return;
   const admin = getFeedbackAdminConfig();
   if (admin.webhookUrl) {
-    badge.innerHTML = `<i data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-600 shrink-0"></i><span>Phản hồi sẽ được ghi tự động vào 3 tab Google Sheet qua Google Apps Script đã cấu hình.</span>`;
+    badge.innerHTML = `<i data-lucide="shield-check" class="w-3.5 h-3.5 text-emerald-600 shrink-0"></i><span>Phản hồi sẽ được ghi vào Google Sheet của web, thành viên khác không xem được.</span>`;
   } else {
     badge.innerHTML = `<i data-lucide="info" class="w-3.5 h-3.5 text-amber-600 shrink-0"></i><span>Chưa gắn Google Apps Script: phản hồi chỉ lưu cục bộ trên trình duyệt này (không gửi ra dịch vụ bên ngoài).</span>`;
   }
@@ -127,10 +126,16 @@ function renderFeedbackAdminSection() {
   if (adminPanel) adminPanel.classList.remove('hidden');
   if (receiverBox) receiverBox.classList.toggle('hidden', !fbShowReceiverConfig);
 
-  const emailInput = document.getElementById('fbAdminEmailInput');
+  const hasServer = !!getActiveAppsScriptUrl();
+  const receiverDesc = document.getElementById('fbReceiverDesc');
+  document.querySelectorAll('[data-fb-no-server]').forEach(el => el.classList.toggle('hidden', hasServer));
+  if (receiverDesc) {
+    receiverDesc.textContent = hasServer
+      ? 'Góp ý từ mọi máy đang tự ghi vào Google Sheet của web, bạn không cần cài gì thêm. Ở đây chỉ để đổi mã PIN hộp thư.'
+      : 'Web chưa gắn máy chủ. Điền URL Google Apps Script hoặc Formspree của bạn để nhận góp ý gửi từ máy khác.';
+  }
   const hookInput = document.getElementById('fbAdminWebhookInput');
   const statusPill = document.getElementById('fbDeliveryStatusPill');
-  if (emailInput) emailInput.value = admin.ownerEmail || '';
   if (hookInput) hookInput.value = state.feedbackAdmin.webhookUrl || '';
   if (statusPill) {
     if (admin.webhookUrl) {
@@ -253,6 +258,7 @@ function renderFeedbackAdminSection() {
 }
 
 function renderFeedback() {
+  if (fbResult && fbResult.scope !== getPendingScopeKey()) closeFeedbackResult();
   syncFeedbackFormUI();
   renderFeedbackDeliveryBadge();
   renderFeedbackAdminSection();
@@ -295,50 +301,112 @@ function openFeedbackPinModal() {
 }
 
 async function deliverPrivateFeedbackToOwner(fb) {
-  const admin = getFeedbackAdminConfig();
-  const deliveredChannels = [];
-
-  // Kênh 1: Webhook riêng (Google Apps Script / Formspree) - dùng CORS chuẩn để kiểm tra kết quả thật
-  if (admin.webhookUrl) {
-    try {
-      const isFormspree = admin.webhookUrl.includes('formspree.io');
-      const secret = typeof getActiveAppsScriptSecret === 'function' ? getActiveAppsScriptSecret() : '';
-      const payload = {
-        event: 'private_feedback',
-        room: state.roomName,
-        roomCode: state.roomCode,
-        ownerEmail: admin.ownerEmail,
-        typeCode: fb.type,
-        type: (FB_TYPE_META[fb.type] || FB_TYPE_META.review).label,
-        rating: `${fb.rating}/5 ★`,
-        author: fb.anonymous ? 'Ẩn danh' : (fb.author || 'Ẩn danh'),
-        senderPhone: fb.anonymous ? '' : (fb.senderPhone || ''),
-        feature: fb.feature,
-        content: fb.content,
-        createdAt: fb.createdAt
-      };
-      if (secret && !isFormspree) payload.secret = secret;
-
-      const res = await fetch(admin.webhookUrl, {
-        method: 'POST',
-        headers: isFormspree
-          ? { 'Content-Type': 'application/json', Accept: 'application/json' }
-          : { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        let data = null;
-        try { data = await res.json(); } catch (_) { data = null; }
-        if (!data || data.ok !== false) {
-          deliveredChannels.push('Webhook');
-        }
-      }
-    } catch (e) {}
+  const { webhookUrl } = getFeedbackAdminConfig();
+  if (!webhookUrl) return { sent: false, error: '' };
+  const payload = {
+    event: 'private_feedback',
+    feedbackId: fb.id, // bấm "Gửi lại" thì máy chủ nhận ra góp ý cũ, không ghi thêm dòng
+    room: state.roomName,
+    roomCode: state.roomCode,
+    typeCode: fb.type,
+    type: (FB_TYPE_META[fb.type] || FB_TYPE_META.review).label,
+    rating: `${fb.rating}/5 ★`,
+    author: fb.anonymous ? 'Ẩn danh' : (fb.author || 'Ẩn danh'),
+    senderPhone: fb.anonymous ? '' : (fb.senderPhone || ''),
+    feature: fb.feature,
+    content: fb.content,
+    createdAt: fb.createdAt
+  };
+  if (webhookUrl === getActiveAppsScriptUrl()) {
+    const res = await callCloudAuthApi(payload);
+    return { sent: res.ok === true, error: res.error || '' };
   }
 
-  return deliveredChannels;
+  // Webhook riêng do Chủ phòng tự gắn: không gửi kèm mã chung hay phiên đăng nhập của web
+  try {
+    const isFormspree = webhookUrl.includes('formspree.io');
+    const res = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: isFormspree
+        ? { 'Content-Type': 'application/json', Accept: 'application/json' }
+        : { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => null);
+    return { sent: res.ok && (!data || data.ok !== false), error: (data && data.error) || '' };
+  } catch (e) {
+    return { sent: false, error: 'Không kết nối được tới nơi nhận góp ý.' };
+  }
 }
 
+function closeFeedbackResult() {
+  fbResult = null;
+  document.getElementById('fbSubmitSuccessBox').className = 'hidden';
+  document.getElementById('feedbackForm').classList.remove('hidden');
+}
+
+function showFeedbackResult(fb, result) {
+  const canResend = !result.sent && !!getFeedbackAdminConfig().webhookUrl;
+  const view = result.sent
+    ? { box: 'bg-emerald-50/70 border-emerald-200', mark: 'bg-emerald-100 text-emerald-700', icon: 'check-circle-2', title: 'Đã gửi phản hồi riêng tư thành công!', text: 'Cảm ơn bạn đã đóng góp. Phản hồi đã tới người quản lý web, thành viên khác không xem được.' }
+    : canResend
+      ? { box: 'bg-amber-50/70 border-amber-200', mark: 'bg-amber-100 text-amber-700', icon: 'cloud-off', title: 'Chưa gửi được tới người quản lý web', text: `${result.error} Góp ý của bạn vẫn được lưu trong phòng, chỉ Chủ phòng đọc được.`.trim() }
+      : { box: 'bg-amber-50/70 border-amber-200', mark: 'bg-amber-100 text-amber-700', icon: 'hard-drive', title: 'Đã lưu góp ý trên máy này', text: 'Web chưa gắn máy chủ nên góp ý chưa được gửi đi đâu.' };
+  const box = document.getElementById('fbSubmitSuccessBox');
+  fbResult = { fb, scope: getPendingScopeKey() };
+  document.getElementById('feedbackForm').classList.add('hidden');
+  box.className = `py-6 px-4 rounded-2xl border text-center space-y-3 ${view.box}`;
+  box.innerHTML = `
+    <div class="w-12 h-12 mx-auto rounded-2xl flex items-center justify-center ${view.mark}">
+      <i data-lucide="${view.icon}" class="w-6 h-6"></i>
+    </div>
+    <div class="space-y-1">
+      <h4 class="text-sm font-extrabold text-slate-900">${view.title}</h4>
+      <p class="text-xs text-slate-600 max-w-md mx-auto">${escapeHtml(view.text)}</p>
+    </div>
+    <div class="flex flex-wrap justify-center gap-2">
+      ${canResend ? `<button type="button" id="fbResendBtn" class="btn-primary px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60">
+        <i data-lucide="send" class="w-3.5 h-3.5"></i> <span>Gửi lại</span>
+      </button>` : ''}
+      <button type="button" id="fbSendAnotherBtn" class="px-4 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-50 transition inline-flex items-center gap-1.5">
+        <i data-lucide="plus" class="w-3.5 h-3.5"></i> Gửi thêm phản hồi khác
+      </button>
+    </div>`;
+  if (canResend) document.getElementById('fbResendBtn').onclick = resendFeedback;
+  document.getElementById('fbSendAnotherBtn').onclick = () => {
+    closeFeedbackResult();
+    document.getElementById('fbContent').focus();
+  };
+}
+
+function finishFeedbackSend(fb, result) {
+  if (result.sent) {
+    // Tìm lại theo mã vì dữ liệu phòng có thể vừa được tải mới trong lúc chờ
+    const saved = (state.feedbacks || []).find(f => f.id === fb.id);
+    if (saved) {
+      saved.deliveredVia = 'Đã gửi tới người quản lý web';
+      saveState();
+    }
+  }
+  showFeedbackResult(fb, result);
+  renderFeedback();
+  if (result.sent) {
+    showToast('Đã gửi góp ý tới người quản lý web!', 'success');
+    if (typeof triggerConfetti === 'function') triggerConfetti();
+  } else {
+    showToast(result.error || 'Góp ý mới được lưu lại, chưa gửi đi.', result.error ? 'error' : 'dark');
+  }
+}
+
+async function resendFeedback() {
+  const pending = fbResult;
+  const btn = document.getElementById('fbResendBtn');
+  if (!pending || !btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.querySelector('span').textContent = 'Đang gửi...';
+  const result = await deliverPrivateFeedbackToOwner(pending.fb);
+  if (fbResult === pending && pending.scope === getPendingScopeKey()) finishFeedbackSend(pending.fb, result);
+}
 function buildGoogleAppsScriptFeedbackSnippet() {
   return `function doPost(e) {
   var lock = LockService.getScriptLock();
@@ -513,54 +581,26 @@ function initFeedbackEvents() {
     receiverForm.onsubmit = (e) => {
       e.preventDefault();
       if (!isCurrentUserFeedbackOwner() || !fbAdminUnlocked) return;
-      const newEmail = document.getElementById('fbAdminEmailInput').value.trim();
-      const newWebhook = document.getElementById('fbAdminWebhookInput').value.trim();
       const newPin = document.getElementById('fbAdminNewPinInput').value.trim();
-
-      if (newEmail && typeof isValidEmail === 'function' && !isValidEmail(newEmail)) {
-        showToast('Email nhận Feedback không hợp lệ.', 'error');
+      if (newPin && newPin.length < 4) {
+        showToast('Mã PIN mới cần tối thiểu 4 ký tự.', 'error');
         return;
       }
-
-      state.feedbackAdmin.ownerEmail = newEmail;
-      state.feedbackAdmin.webhookUrl = newWebhook;
+      if (!getActiveAppsScriptUrl()) state.feedbackAdmin.webhookUrl = document.getElementById('fbAdminWebhookInput').value.trim();
       if (newPin) {
-        if (newPin.length < 4) {
-          showToast('Mã PIN mới cần tối thiểu 4 ký tự.', 'error');
-          return;
-        }
         state.feedbackAdmin.pinHash = hashFeedbackPin(newPin);
         document.getElementById('fbAdminNewPinInput').value = '';
       }
       saveState();
       renderFeedback();
-      showToast('Đã lưu cấu hình nhận Feedback riêng tư!', 'success');
+      showToast('Đã lưu cài đặt hộp thư!', 'success');
     };
   }
 
   const copyScriptBtn = document.getElementById('copyFbAppsScriptBtn');
   if (copyScriptBtn) {
     copyScriptBtn.onclick = () => {
-      copyText(buildGoogleAppsScriptFeedbackSnippet(), 'Đã sao chép mã Google Apps Script nhận Feedback về Email & Sheets!');
-    };
-  }
-
-  const copyConfigBtn = document.getElementById('copyFbOwnerConfigBtn');
-  if (copyConfigBtn) {
-    copyConfigBtn.onclick = () => {
-      const admin = getFeedbackAdminConfig();
-      const snippet = `const FEEDBACK_OWNER_CONFIG = {\n  ownerPhone: '${admin.ownerPhone}',\n  ownerEmail: '${admin.ownerEmail}',\n  webhookUrl: '${state.feedbackAdmin.webhookUrl || ''}',\n  defaultAdminPin: ''\n};`;
-      copyText(snippet, 'Đã sao chép đoạn cấu hình! Dán vào js/config.js trước khi chia sẻ web.');
-    };
-  }
-
-  const sendAnotherBtn = document.getElementById('fbSendAnotherBtn');
-  if (sendAnotherBtn) {
-    sendAnotherBtn.onclick = () => {
-      document.getElementById('fbSubmitSuccessBox').classList.add('hidden');
-      document.getElementById('feedbackForm').classList.remove('hidden');
-      const contentEl = document.getElementById('fbContent');
-      if (contentEl) contentEl.focus();
+      copyText(buildGoogleAppsScriptFeedbackSnippet(), 'Đã sao chép mã Google Apps Script nhận góp ý về Google Sheets!');
     };
   }
 
@@ -610,12 +650,8 @@ function initFeedbackEvents() {
     }
     if (typeof renderAdminDashboard === 'function') renderAdminDashboard();
 
-    const channels = await deliverPrivateFeedbackToOwner(fb);
-    if (channels.length) {
-      fb.deliveredVia = `Đã gửi: ${channels.join(' + ')}`;
-      saveState();
-    }
-
+    const scope = getPendingScopeKey();
+    const result = await deliverPrivateFeedbackToOwner(fb);
     document.getElementById('fbContent').value = '';
     fbSelectedType = 'review';
     fbSelectedRating = 5;
@@ -625,17 +661,7 @@ function initFeedbackEvents() {
       submitBtn.innerHTML = originalHtml;
     }
 
-    document.getElementById('feedbackForm').classList.add('hidden');
-    const successBox = document.getElementById('fbSubmitSuccessBox');
-    successBox.classList.remove('hidden');
-
-    renderFeedback();
-    showToast(
-      channels.length
-        ? `Đã gửi Feedback tới Chủ sở hữu qua ${channels.join(' + ')}!`
-        : 'Đã lưu tạm trên trình duyệt này (chưa gắn Google Apps Script/Email nên chưa gửi đi xa).',
-      channels.length ? 'success' : 'dark'
-    );
-    if (channels.length && typeof triggerConfetti === 'function') triggerConfetti();
+    // Đã đăng xuất hoặc đổi phòng trong lúc chờ thì không hiện kết quả cho người khác
+    if (scope === getPendingScopeKey()) finishFeedbackSend(fb, result);
   };
 }

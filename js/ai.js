@@ -2,7 +2,7 @@
    ai.js - Trợ lý AI: Phân tích quỹ phòng, báo cáo Note cuối tháng & Chatbox
    ========================================================================== */
 
-const FIXED_EXPENSE_CATEGORIES = new Set(['Điện', 'Nước', 'Internet', 'Gas & Rác', 'Tiền nhà', 'Đồ dùng chung', 'Sửa chữa']);
+const FIXED_EXPENSE_CATEGORIES = new Set(['Điện', 'Nước', 'Internet', 'Gas & Rác', 'Tiền nhà', 'Đồ dùng', 'Sửa chữa']);
 
 function computeAIAnalysis() {
   const curM = monthKey(0);
@@ -13,7 +13,7 @@ function computeAIAnalysis() {
 
   const curFundTotal = curExpenses.reduce((s, e) => s + e.amount, 0);
   const curTotal = curFundTotal + noteReport.total;
-  const prevTotal = prevExpenses.reduce((s, e) => s + e.amount, 0);
+  const prevTotal = prevExpenses.reduce((s, e) => s + e.amount, 0) + computeNoteReport(prevM).total;
   const budget = state.monthlyBudget || 1500000;
 
   // Tách chi phí cố định (tiền nhà, điện, nước, mạng, rác) khỏi chi phí biến đổi hằng ngày
@@ -314,10 +314,12 @@ async function askGeminiAI(question, historyTurns = []) {
   if (maxTurns > 0) {
     (Array.isArray(historyTurns) ? historyTurns : []).slice(-maxTurns).forEach(turn => {
       if (!turn || !turn.text) return;
-      contents.push({
-        role: turn.role === 'model' ? 'model' : 'user',
-        parts: [{ text: String(turn.text).slice(0, maxChars) }]
-      });
+      const role = turn.role === 'model' ? 'model' : 'user';
+      const text = String(turn.text).slice(0, maxChars);
+      const prev = contents[contents.length - 1];
+      // Hội thoại phải mở đầu bằng người dùng, nhiều tin liền nhau của cùng một bên thì gộp lại
+      if (prev && prev.role === role) prev.parts[0].text += `\n${text}`;
+      else if (prev || role === 'user') contents.push({ role, parts: [{ text }] });
     });
   }
   contents.push({ role: 'user', parts: [{ text: String(question || '').trim() }] });
@@ -387,8 +389,6 @@ async function askGeminiAI(question, historyTurns = []) {
     const replyText = String(json.reply).trim();
     if (json.provider === 'claude') {
       console.info('[RoomMate AI] Toàn bộ key Gemini tạm hết/quá tải -> đã tự chuyển sang Claude:', json.model);
-    } else if (json.keySlot && json.keySlot !== 'GEMINI_API_KEY') {
-      console.info('[RoomMate AI] Đã tự chuyển sang key Gemini dự phòng:', json.keySlot, json.model);
     }
     return {
       ok: true,
@@ -396,7 +396,6 @@ async function askGeminiAI(question, historyTurns = []) {
       html: formatAiMarkdownToHtml(replyText),
       source: json.provider || 'gemini_proxy',
       model: json.model || model,
-      keySlot: json.keySlot || null,
       usage: json.usage || null
     };
   } catch (err) {
@@ -504,9 +503,12 @@ function answerAIChat(question) {
   // 5. Ai chưa đóng tiền / công nợ quỹ (không khớp chữ "thu" đơn lẻ để tránh nhầm "thuê nhà", "mùa thu")
   if (/(nợ|chưa đóng|chua dong|cần đóng|can dong|cần thu|can thu|chưa thu|chua thu|ai chưa|ai chua|đóng quỹ|dong quy)/i.test(q)) {
     const curMonthExps = state.expenses.filter(e => (e.date || '').startsWith(monthKey(0)));
-    if (!curMonthExps.length) return 'Tháng này chưa có khoản chi quỹ phòng nào.';
-    if (!ai.unpaidList.length) return 'Tháng này tất cả thành viên đều đã đóng quỹ đầy đủ 100%!';
-    return 'Các bạn còn cần đóng tháng này:<br>' + ai.unpaidList.map(x => `• <b>${escapeHtml(x.member.name)}</b>: ${fmtVND(x.owes)} (${x.count} khoản)`).join('<br>');
+    if (!ai.unpaidList.length) {
+      return curMonthExps.length
+        ? 'Tháng này tất cả thành viên đều đã đóng quỹ đầy đủ 100%!'
+        : 'Không ai còn nợ quỹ. Tháng này chưa có khoản chi quỹ phòng nào.';
+    }
+    return 'Các bạn còn cần đóng:<br>' + ai.unpaidList.map(x => `• <b>${escapeHtml(x.member.name)}</b>: ${fmtVND(x.owes)} (${x.count} khoản${x.priorOwes > 0 ? `, gồm nợ cũ ${fmtVND(x.priorOwes)}` : ''})`).join('<br>');
   }
 
   // 6. Lịch trực nhật (không khớp "hôm nay" đơn lẻ)
@@ -542,6 +544,10 @@ function initAIEvents() {
     const box = document.getElementById('aiChatMessages');
     if (!box) return;
     aiChatBusy = true;
+    // Đổi phòng, đổi tài khoản hoặc làm mới khung chat trong lúc chờ thì bỏ câu trả lời của cuộc trò chuyện cũ
+    const scope = getPendingScopeKey();
+    const history = aiChatHistory;
+    const movedAway = () => getPendingScopeKey() !== scope || aiChatHistory !== history;
     const typingWrap = document.createElement('div');
     typingWrap.className = 'flex justify-start';
     typingWrap.innerHTML = `<div class="chat-bubble px-3 py-2.5 rounded-2xl rounded-bl-sm bg-slate-100"><div class="ai-typing-dots" aria-label="AI đang trả lời"><span></span><span></span><span></span></div></div>`;
@@ -551,6 +557,7 @@ function initAIEvents() {
     try {
       const apiRes = await askGeminiAI(question, aiChatHistory);
       typingWrap.remove();
+      if (movedAway()) return;
       if (apiRes && apiRes.ok && apiRes.html) {
         aiChatHistory.push({ role: 'user', text: question });
         aiChatHistory.push({ role: 'model', text: apiRes.text });
@@ -566,7 +573,7 @@ function initAIEvents() {
       }
     } catch (_) {
       typingWrap.remove();
-      appendChat('ai', answerAIChat(question));
+      if (!movedAway()) appendChat('ai', answerAIChat(question));
     } finally {
       aiChatBusy = false;
     }

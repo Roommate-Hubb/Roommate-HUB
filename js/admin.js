@@ -1,105 +1,30 @@
 /* ==========================================================================
-   admin.js - Trang Quản lý Admin (Phân quyền truy cập, Thống kê lượt đăng nhập & đánh giá)
+   admin.js - Trang Quản lý Admin (Quản trị viên, Thống kê lượt đăng nhập & đánh giá)
    ========================================================================== */
 
-const ADMIN_ACCESS_KEY = 'rmh_admin_access_v1';
+// Ai là quản trị viên do máy chủ quyết định (thuộc tính ADMIN_USER_IDS trong Apps Script).
+// Chỉ nhớ trong lúc trang đang mở, không ghi vào máy, để sửa bộ nhớ trình duyệt cũng không mở được tab Quản trị.
+let adminConfirmedUserId = '';
+let adminCheckedToken = '';
+let adminCheckRetryAt = 0;
+let adminCloudUsersCache = null;
+let adminCloudUsersFetching = false;
 
-function getConfigAdminWhitelists() {
-  const phones = (typeof ADMIN_WHITELIST_PHONES !== 'undefined' && Array.isArray(ADMIN_WHITELIST_PHONES))
-    ? ADMIN_WHITELIST_PHONES.map(p => normalizePhone(p)).filter(Boolean)
-    : [];
-  const emails = (typeof ADMIN_WHITELIST_EMAILS !== 'undefined' && Array.isArray(ADMIN_WHITELIST_EMAILS))
-    ? ADMIN_WHITELIST_EMAILS.map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
-    : [];
-  return { phones, emails };
-}
-
-function loadAdminAccessConfig() {
-  try {
-    const raw = localStorage.getItem(ADMIN_ACCESS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        superAdminId: parsed.superAdminId || '',
-        superAdminPhone: normalizePhone(parsed.superAdminPhone || ''),
-        superAdminEmail: String(parsed.superAdminEmail || '').trim().toLowerCase(),
-        allowedPhones: Array.isArray(parsed.allowedPhones) ? Array.from(new Set(parsed.allowedPhones.map(p => normalizePhone(p)).filter(Boolean))) : [],
-        allowedEmails: Array.isArray(parsed.allowedEmails) ? Array.from(new Set(parsed.allowedEmails.map(e => String(e || '').trim().toLowerCase()).filter(Boolean))) : []
-      };
-    }
-  } catch (e) {}
-  return { superAdminId: '', superAdminPhone: '', superAdminEmail: '', allowedPhones: [], allowedEmails: [] };
-}
-
-function saveAdminAccessConfig(cfg) {
-  try {
-    localStorage.setItem(ADMIN_ACCESS_KEY, JSON.stringify({
-      superAdminId: cfg.superAdminId || '',
-      superAdminPhone: normalizePhone(cfg.superAdminPhone || ''),
-      superAdminEmail: String(cfg.superAdminEmail || '').trim().toLowerCase(),
-      allowedPhones: Array.from(new Set((cfg.allowedPhones || []).map(p => normalizePhone(p)).filter(Boolean))),
-      allowedEmails: Array.from(new Set((cfg.allowedEmails || []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean)))
-    }));
-  } catch (e) {}
-}
-
-function ensureAdminAccessInitialized(user) {
-  const cfg = loadAdminAccessConfig();
-  const wl = getConfigAdminWhitelists();
-  if (wl.phones.length || wl.emails.length) {
-    return cfg;
-  }
-  if (!cfg.superAdminPhone && !cfg.superAdminEmail) {
-    const allAccs = typeof loadAccounts === 'function' ? loadAccounts() : (accounts || []);
-    const seed = allAccs[0] || user;
-    if (seed && (seed.phone || seed.email)) {
-      cfg.superAdminId = seed.id || '';
-      cfg.superAdminPhone = normalizePhone(seed.phone || '');
-      cfg.superAdminEmail = String(seed.email || '').trim().toLowerCase();
-      saveAdminAccessConfig(cfg);
-    }
-  }
-  return cfg;
-}
-
-function isUserSuperAdmin(user) {
-  if (!user) return false;
-  const phone = normalizePhone(user.phone || '');
-  const email = String(user.email || '').trim().toLowerCase();
-  const wl = getConfigAdminWhitelists();
-  if (wl.phones.length || wl.emails.length) {
-    return !!(
-      (phone && wl.phones.includes(phone)) ||
-      (email && wl.emails.includes(email))
-    );
-  }
-  const cfg = ensureAdminAccessInitialized(user);
-  if (cfg.superAdminId && user.id && cfg.superAdminId === user.id) return true;
-  if (cfg.superAdminPhone && phone && cfg.superAdminPhone === phone) return true;
-  if (cfg.superAdminEmail && email && cfg.superAdminEmail === email) return true;
-  return false;
-}
-
-function canUserAccessAdmin(user) {
-  if (!user) return false;
-  if (isUserSuperAdmin(user)) return true;
-  const cfg = ensureAdminAccessInitialized(user);
-  const phone = normalizePhone(user.phone || '');
-  const email = String(user.email || '').trim().toLowerCase();
-  if (phone && cfg.allowedPhones.includes(phone)) return true;
-  if (email && cfg.allowedEmails.includes(email)) return true;
-  return false;
-}
-
-function isCurrentUserSuperAdmin() {
-  return isUserSuperAdmin(currentUser);
+function hasAdminServer() {
+  return typeof getActiveAppsScriptUrl === 'function' && !!getActiveAppsScriptUrl();
 }
 
 function canCurrentUserAccessAdmin() {
-  return canUserAccessAdmin(currentUser);
+  if (!currentUser) return false;
+  if (hasAdminServer()) return !!currentUser.id && currentUser.id === adminConfirmedUserId;
+  // Web chưa gắn máy chủ: dữ liệu chỉ nằm trên máy này nên tài khoản đầu tiên của máy là quản trị viên
+  const first = loadAccounts()[0];
+  return !first || normalizePhone(first.phone) === normalizePhone(currentUser.phone);
 }
 
 function updateAdminNavVisibility() {
+  const token = currentUser && currentUser.sessionToken;
+  if (token && token !== adminCheckedToken && Date.now() >= adminCheckRetryAt) fetchAdminCloudUsers();
   const allowed = canCurrentUserAccessAdmin();
   document.querySelectorAll('[data-tab="admin"]').forEach(btn => {
     btn.classList.toggle('hidden', !allowed);
@@ -112,154 +37,56 @@ function updateAdminNavVisibility() {
   }
 }
 
-function grantAdminAccessByIdentifier(rawIdentifier) {
-  if (!canCurrentUserAccessAdmin()) {
-    showToast('Bạn không có quyền quản trị để thực hiện thao tác này.', 'error');
-    return false;
-  }
-  const val = String(rawIdentifier || '').trim();
-  if (!val) {
-    showToast('Vui lòng nhập SĐT hoặc Email của tài khoản cần cấp quyền.', 'error');
-    return false;
-  }
-  const cfg = ensureAdminAccessInitialized(currentUser);
-  if (val.includes('@')) {
-    const email = val.toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
-      showToast('Địa chỉ Email không hợp lệ.', 'error');
-      return false;
+async function fetchAdminCloudUsers() {
+  const token = currentUser && currentUser.sessionToken;
+  if (!token || adminCloudUsersFetching || !hasAdminServer()) return;
+  adminCloudUsersFetching = true;
+  const res = await callCloudAuthApi({ event: 'list_users_admin' });
+  adminCloudUsersFetching = false;
+  // Đã đổi tài khoản trong lúc chờ thì bỏ kết quả này, updateAdminNavVisibility sẽ hỏi lại cho người mới
+  if (currentUser && currentUser.sessionToken === token) {
+    if (res.ok || res.code === 'not_admin') {
+      adminCheckedToken = token;
+      adminConfirmedUserId = res.ok ? currentUser.id : '';
+      adminCloudUsersCache = res.ok && Array.isArray(res.users) ? res.users : null;
+    } else {
+      adminCheckRetryAt = Date.now() + 60000; // mất mạng hoặc máy chủ lỗi: một phút sau mới hỏi lại
     }
-    if (!cfg.allowedEmails.includes(email)) cfg.allowedEmails.push(email);
-    saveAdminAccessConfig(cfg);
-    showToast(`Đã cấp quyền truy cập trang Admin cho ${email}!`, 'success');
-    return true;
   }
-  const phone = normalizePhone(val);
-  if (!phone || phone.length < 9) {
-    showToast('Số điện thoại không hợp lệ (VD: 0912345678).', 'error');
-    return false;
-  }
-  if (!cfg.allowedPhones.includes(phone)) cfg.allowedPhones.push(phone);
-  saveAdminAccessConfig(cfg);
-  showToast(`Đã cấp quyền truy cập trang Admin cho SĐT ${phone}!`, 'success');
-  return true;
-}
-
-function revokeAdminAccess(type, value) {
-  if (!canCurrentUserAccessAdmin()) return;
-  const cfg = ensureAdminAccessInitialized(currentUser);
-  if (type === 'phone') {
-    const p = normalizePhone(value);
-    if (p && p === cfg.superAdminPhone) {
-      showToast('Không thể thu hồi quyền của Quản trị viên gốc.', 'error');
-      return;
-    }
-    cfg.allowedPhones = cfg.allowedPhones.filter(x => x !== p);
-  } else if (type === 'email') {
-    const em = String(value || '').trim().toLowerCase();
-    if (em && em === cfg.superAdminEmail) {
-      showToast('Không thể thu hồi quyền của Quản trị viên gốc.', 'error');
-      return;
-    }
-    cfg.allowedEmails = cfg.allowedEmails.filter(x => x !== em);
-  }
-  saveAdminAccessConfig(cfg);
   updateAdminNavVisibility();
-  renderAdminDashboard();
-  showToast(`Đã thu hồi quyền Admin của ${value}.`, 'dark');
+  if (!adminCloudUsersCache || !canCurrentUserAccessAdmin()) return;
+  renderAdminAccessManager();
+  const el = document.getElementById('adminCloudUsersCount');
+  if (el) el.textContent = String(adminCloudUsersCache.length);
+  const sub = document.getElementById('adminCloudUsersSource');
+  if (sub) sub.textContent = res.storage === 'supabase' ? 'Trên hệ thống (Supabase)' : 'Trên hệ thống';
 }
 
 function renderAdminAccessManager() {
-  const allowedEl = document.getElementById('adminAllowedList');
-  const quickEl = document.getElementById('adminQuickGrantList');
-  const selfBadge = document.getElementById('adminRoleSelfBadge');
-  if (!allowedEl || !quickEl) return;
-
-  const cfg = ensureAdminAccessInitialized(currentUser);
-  const wl = getConfigAdminWhitelists();
-  const allAccs = typeof loadAccounts === 'function' ? loadAccounts() : (accounts || []);
-
-  if (selfBadge) {
-    selfBadge.textContent = isCurrentUserSuperAdmin() ? 'Quản trị viên gốc' : 'Quản trị viên được cấp phép';
-  }
-
-  const findAccountBy = (phone, email) => allAccs.find(a =>
-    (phone && normalizePhone(a.phone) === phone) ||
-    (email && String(a.email || '').trim().toLowerCase() === email)
-  );
-
-  const allowedRows = [];
-  if (wl.phones.length || wl.emails.length) {
-    wl.phones.forEach(p => {
-      const acc = findAccountBy(p, '');
-      allowedRows.push({ label: acc ? `${acc.name} (${p})` : p, tag: 'Gốc (config.js)', removable: false });
-    });
-    wl.emails.forEach(em => {
-      const acc = findAccountBy('', em);
-      allowedRows.push({ label: acc ? `${acc.name} (${em})` : em, tag: 'Gốc (config.js)', removable: false });
-    });
-  } else if (cfg.superAdminPhone || cfg.superAdminEmail) {
-    const acc = findAccountBy(cfg.superAdminPhone, cfg.superAdminEmail);
-    const idTxt = cfg.superAdminPhone || cfg.superAdminEmail;
-    allowedRows.push({ label: acc ? `${acc.name} (${idTxt})` : idTxt, tag: 'Quản trị viên gốc', removable: false });
-  }
-
-  cfg.allowedPhones.forEach(p => {
-    if (p === cfg.superAdminPhone || wl.phones.includes(p)) return;
-    const acc = findAccountBy(p, '');
-    allowedRows.push({ label: acc ? `${acc.name} (${p})` : p, tag: 'Được cấp phép', removable: true, type: 'phone', value: p });
-  });
-  cfg.allowedEmails.forEach(em => {
-    if (em === cfg.superAdminEmail || wl.emails.includes(em)) return;
-    const acc = findAccountBy('', em);
-    allowedRows.push({ label: acc ? `${acc.name} (${em})` : em, tag: 'Được cấp phép', removable: true, type: 'email', value: em });
-  });
-
-  allowedEl.innerHTML = allowedRows.length
-    ? allowedRows.map(r => `
-        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100 text-xs">
-          <div class="min-w-0 flex items-center gap-1.5">
-            <span class="font-semibold text-slate-800 truncate">${escapeHtml(r.label)}</span>
-            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-full ${r.removable ? 'bg-sky-100 text-sky-800' : 'bg-amber-100 text-amber-800'} shrink-0">${escapeHtml(r.tag)}</span>
-          </div>
-          ${r.removable
-            ? `<button type="button" data-admin-revoke="${r.type}|${escapeHtml(r.value)}" class="px-2 py-1 rounded-lg text-[11px] font-semibold text-rose-600 hover:bg-rose-50 shrink-0">Thu hồi</button>`
-            : ''}
-        </div>
-      `).join('')
-    : '<p class="text-xs text-slate-500">Chưa có tài khoản nào được cấp quyền.</p>';
-
-  const ungrantedAccs = allAccs.filter(a => !canUserAccessAdmin(a));
-  quickEl.innerHTML = ungrantedAccs.length
-    ? ungrantedAccs.map(a => {
-        const idVal = normalizePhone(a.phone) || a.email || '';
-        return `
-          <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100 text-xs">
-            <div class="min-w-0">
-              <p class="font-semibold text-slate-800 truncate">${escapeHtml(a.name)}</p>
-              <p class="text-[11px] text-slate-500 truncate num-tabular">${escapeHtml(a.phone || a.email || '')}</p>
-            </div>
-            <button type="button" data-admin-quick-grant="${escapeHtml(idVal)}" class="px-2.5 py-1 rounded-lg bg-brand-50 text-brand-700 border border-brand-200 text-[11px] font-semibold hover:bg-brand-100 shrink-0">+ Cho phép</button>
-          </div>
-        `;
-      }).join('')
-    : '<p class="text-xs text-slate-500 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100">Tất cả tài khoản đã đăng ký trên máy đều đã có quyền (hoặc nhập SĐT/Email ở trên để cấp trước cho tài khoản mới).</p>';
-
-  allowedEl.querySelectorAll('[data-admin-revoke]').forEach(btn => {
-    btn.onclick = () => {
-      const [t, v] = btn.dataset.adminRevoke.split('|');
-      revokeAdminAccess(t, v);
-    };
-  });
-  quickEl.querySelectorAll('[data-admin-quick-grant]').forEach(btn => {
-    btn.onclick = () => {
-      if (grantAdminAccessByIdentifier(btn.dataset.adminQuickGrant)) {
-        renderAdminDashboard();
-      }
-    };
-  });
+  const card = document.getElementById('adminAccessCard');
+  const listEl = document.getElementById('adminAllowedList');
+  if (!card || !listEl) return;
+  card.classList.toggle('hidden', !hasAdminServer());
+  const admins = (adminCloudUsersCache || []).filter(u => u.isAdmin || u.id === adminConfirmedUserId);
+  listEl.innerHTML = admins.map(u => `
+    <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100 text-xs">
+      <span class="font-semibold text-slate-800 break-all">${escapeHtml(u.name || 'Người dùng')} (${escapeHtml(u.phone || u.email || '')})</span>
+      ${u.id === adminConfirmedUserId ? '<span class="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-brand-50 text-brand-700">Bạn</span>' : ''}
+    </div>
+  `).join('');
 }
 
+function copyAdminUserId(rawIdentifier) {
+  const val = String(rawIdentifier || '').trim().toLowerCase();
+  const user = (adminCloudUsersCache || []).find(u => val.includes('@')
+    ? String(u.email || '').trim().toLowerCase() === val
+    : !!normalizePhone(val) && normalizePhone(u.phone) === normalizePhone(val));
+  if (!user) {
+    showToast('Không có tài khoản nào dùng SĐT hoặc Gmail này.', 'error');
+    return;
+  }
+  copyText(user.id, `Đã chép mã tài khoản của ${user.name || user.phone}. Dán vào ADMIN_USER_IDS trong Apps Script.`);
+}
 
 function collectAllRoomFeedbacks() {
   const rooms = typeof loadRoomsMap === 'function' ? loadRoomsMap() : {};
@@ -294,29 +121,10 @@ function collectAllRoomFeedbacks() {
 function formatAdminTime(isoStr) {
   if (!isoStr) return '--';
   const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return String(isoStr);
+  if (Number.isNaN(d.getTime())) return '--';
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} • ${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 }
 
-let adminCloudUsersCache = null;
-let adminCloudUsersFetching = false;
-
-async function fetchAdminCloudUsersIfNeeded() {
-  if (adminCloudUsersFetching || typeof callCloudAuthApi !== 'function') return;
-  adminCloudUsersFetching = true;
-  try {
-    const res = await callCloudAuthApi({ event: 'list_users_admin' });
-    if (res && res.ok && Array.isArray(res.users)) {
-      adminCloudUsersCache = res.users;
-      const el = document.getElementById('adminCloudUsersCount');
-      if (el) el.textContent = String(res.users.length);
-      const sub = document.getElementById('adminCloudUsersSource');
-      if (sub) sub.textContent = res.storage === 'supabase' ? 'Trên hệ thống (Supabase)' : 'Trên hệ thống';
-    }
-  } catch {} finally {
-    adminCloudUsersFetching = false;
-  }
-}
 
 function renderAdminDashboard() {
   updateAdminNavVisibility();
@@ -326,7 +134,7 @@ function renderAdminDashboard() {
   const fbListEl = document.getElementById('adminFeedbacksList');
   if (!kpiWrap || !loginListEl || !fbListEl) return;
   renderAdminAccessManager();
-  fetchAdminCloudUsersIfNeeded();
+  fetchAdminCloudUsers();
 
   const logs = typeof loadAdminLoginLogs === 'function' ? loadAdminLoginLogs() : [];
   const allAccounts = typeof loadAccounts === 'function' ? loadAccounts() : (accounts || []);
@@ -358,7 +166,7 @@ function renderAdminDashboard() {
         <div>
           <p class="text-[11px] font-semibold text-slate-500">Tài khoản đăng ký</p>
           <p id="adminCloudUsersCount" class="text-xl font-extrabold text-slate-900 mt-1 num-tabular">${adminCloudUsersCache ? adminCloudUsersCache.length : allAccounts.length}</p>
-          <p id="adminCloudUsersSource" class="text-[10px] text-slate-400 mt-0.5">${adminCloudUsersCache ? 'Trên hệ thống (Supabase)' : 'Đang đồng bộ hệ thống...'}</p>
+          <p id="adminCloudUsersSource" class="text-[10px] text-slate-400 mt-0.5">${adminCloudUsersCache ? 'Trên hệ thống' : (hasAdminServer() ? 'Đang đồng bộ hệ thống...' : 'Trên máy này')}</p>
         </div>
         <div class="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
           <i data-lucide="users" class="w-4 h-4"></i>
@@ -400,7 +208,7 @@ function renderAdminDashboard() {
   const filteredLogs = logs.filter(l => {
     if (actionVal !== 'all' && l.action !== actionVal) return false;
     if (searchVal) {
-      const hay = `${l.userName || ''} ${l.phone || ''} ${l.roomCode || ''}`.toLowerCase();
+      const hay = `${l.userName || ''} ${l.phone || ''} ${l.email || ''} ${l.roomCode || ''}`.toLowerCase();
       if (!hay.includes(searchVal)) return false;
     }
     return true;
@@ -417,7 +225,7 @@ function renderAdminDashboard() {
             <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full ${l.action === 'Đăng ký' ? 'bg-emerald-50 text-emerald-700' : 'bg-brand-50 text-brand-700'}">${escapeHtml(l.action || 'Đăng nhập')}</span>
             <span class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">${escapeHtml(l.device || 'Desktop')}</span>
           </div>
-          <p class="text-[11px] text-slate-500 mt-0.5 num-tabular">${escapeHtml(l.phone || 'Chưa có SĐT')}${l.roomCode ? ` • Phòng ${escapeHtml(l.roomCode)}` : ''}</p>
+          <p class="text-[11px] text-slate-500 mt-0.5 num-tabular break-words">${escapeHtml(l.phone || 'Chưa có SĐT')}${l.email ? ` • ${escapeHtml(l.email)}` : ''}${l.roomCode ? ` • Phòng ${escapeHtml(l.roomCode)}` : ''}</p>
         </div>
         <span class="text-[11px] text-slate-500 shrink-0 num-tabular">${formatAdminTime(l.timestamp)}</span>
       </div>
@@ -604,7 +412,7 @@ async function confirmAdminDeleteUser() {
         : describeAdminDeleteError(res));
       return;
     }
-    forgetDeletedUserLocally(target, res);
+    forgetDeletedUserLocally(target);
     const input = document.getElementById('adminDeletePhone');
     if (input) input.value = '';
     const done = `Đã xóa tài khoản ${target.name} (${target.phone}).`;
@@ -620,18 +428,13 @@ async function confirmAdminDeleteUser() {
   }
 }
 
-// Dọn tài khoản vừa xóa trên máy quản trị viên: danh sách đăng nhập cũ và quyền mở tab Admin
-function forgetDeletedUserLocally(target, res) {
-  const email = String((res.user && res.user.email) || '').trim().toLowerCase();
+// Dọn tài khoản vừa xóa khỏi danh sách đăng nhập trên máy quản trị viên
+function forgetDeletedUserLocally(target) {
   const kept = accounts.filter(a => a.id !== target.id && normalizePhone(a.phone) !== target.phone);
   if (kept.length !== accounts.length) {
     accounts = kept;
     saveAccounts(accounts);
   }
-  const cfg = loadAdminAccessConfig();
-  cfg.allowedPhones = cfg.allowedPhones.filter(p => p !== target.phone);
-  if (email) cfg.allowedEmails = cfg.allowedEmails.filter(x => x !== email);
-  saveAdminAccessConfig(cfg);
   if (adminCloudUsersCache) adminCloudUsersCache = adminCloudUsersCache.filter(u => u.id !== target.id);
 }
 
@@ -652,15 +455,11 @@ function initAdminEvents() {
   const exportBtn = document.getElementById('adminExportLoginsBtn');
   const clearBtn = document.getElementById('adminClearLoginsBtn');
 
-  const grantForm = document.getElementById('adminGrantForm');
-  const grantInp = document.getElementById('adminGrantIdentifier');
-  if (grantForm && grantInp) {
-    grantForm.onsubmit = (e) => {
+  const copyIdForm = document.getElementById('adminCopyIdForm');
+  if (copyIdForm) {
+    copyIdForm.onsubmit = (e) => {
       e.preventDefault();
-      if (grantAdminAccessByIdentifier(grantInp.value)) {
-        grantInp.value = '';
-        renderAdminDashboard();
-      }
+      copyAdminUserId(document.getElementById('adminCopyIdInput').value);
     };
   }
   if (searchInp) searchInp.oninput = renderAdminDashboard;
@@ -678,7 +477,7 @@ function initAdminEvents() {
         ['Thoi gian', 'Ten nguoi dung', 'SDT', 'Phong', 'Hanh dong', 'Thiet bi'],
         ...logs.map(l => [l.timestamp, l.userName, l.phone, l.roomCode, l.action, l.device])
       ];
-      const csv = '\uFEFF' + csvRows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n');
+      const csv = '\uFEFF' + csvRows.map(r => r.map(sanitizeCsvCell).join(',')).join('\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
