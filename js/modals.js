@@ -1076,16 +1076,32 @@ function initModalEvents() {
       }
       logHistory(`Đã cập nhật ảnh QR nhận tiền cho ${m.name}.`);
       saveState();
-      if (typeof flushCloudRoomSync === 'function') {
-        flushCloudRoomSync();
-      }
       renderMembersModal();
       renderAll();
       if (window.__reopenPayQr) {
         openPayQrModal(window.__reopenPayQr.expId, window.__reopenPayQr.debtorId);
         window.__reopenPayQr = null;
       }
-      showToast(`Đã lưu & đồng bộ ảnh QR của ${m.name} lên đám mây!`, 'success');
+      if (!getActiveAppsScriptUrl()) {
+        showToast('Đã lưu ảnh QR trên máy này.', 'success');
+        return;
+      }
+      showToast('Đã lưu ảnh QR trên máy này, đang gửi cho cả phòng...', 'dark');
+      const lastToast = window.__toastTimer;
+      const roomCode = state.roomCode;
+      const sent = await flushPendingBeforeLeave(15000);
+      if (sent) {
+        // Hỏi lại cho chắc: Code.gs bản v56 trở về trước, khi lưu bằng Google Sheets, nhận ảnh QR rồi bỏ mất
+        const check = await fetchRoomFromCloud(roomCode, 0, { returnMeta: true });
+        const saved = check.ok && check.room && (check.room.members || []).find(x => x && x.id === m.id);
+        if (saved && !saved.qrImage) {
+          showToast('Máy chủ chưa giữ được ảnh QR nên bạn cùng phòng chưa thấy ảnh. Hãy nhờ người quản lý web cập nhật Code.gs bản mới.', 'error');
+        } else {
+          showToast(`Đã gửi ảnh QR của ${m.name}. Cả phòng sẽ thấy ảnh này khi chuyển tiền.`, 'success');
+        }
+      } else if (window.__toastTimer === lastToast) { // máy chủ báo lỗi riêng thì giữ nguyên thông báo đó
+        showToast('Ảnh QR mới lưu trên máy này, chưa gửi được cho cả phòng. Web sẽ tự gửi lại khi có mạng.', 'error');
+      }
     } catch (err) {
       showToast(err && err.message ? err.message : 'Không thể đọc ảnh QR. Hãy chọn ảnh nhỏ hơn.', 'error');
     } finally {

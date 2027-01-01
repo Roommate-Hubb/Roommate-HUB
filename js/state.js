@@ -615,6 +615,9 @@ function trackDeletedRoomItem(id) {
   }
 }
 
+// Phòng đã tự gửi lại ảnh QR từ lúc mở trang. Chỉ gửi lại một lần, để máy chủ bản cũ không làm các máy gửi đi gửi lại mãi.
+const qrResentRooms = new Set();
+
 function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   if (!cloudRoom || typeof cloudRoom !== 'object') return false;
   const code = String(cloudRoom.roomCode || (state && state.roomCode) || '').toUpperCase();
@@ -646,9 +649,13 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   } else if (prevBg && normalized.theme && !normalized.theme.customBgImage) {
     normalized.theme.customBgImage = prevBg;
   }
-  normalized.members = (normalized.members || []).map(m => (
-    (!m.qrImage && prevQrByMember[m.id]) ? { ...m, qrImage: prevQrByMember[m.id] } : m
-  ));
+  // Ảnh QR tải lên lúc máy chủ Google Sheets chưa biết giữ ảnh (bản v56 trở về trước) chỉ còn trên máy của chính chủ: gửi lại để cả phòng thấy
+  let resendQrOf = '';
+  normalized.members = (normalized.members || []).map(m => {
+    if (m.qrImage || !prevQrByMember[m.id]) return m;
+    if (isMemberCurrentUser(m) && !qrResentRooms.has(code)) resendQrOf = m.id;
+    return { ...m, qrImage: prevQrByMember[m.id] };
+  });
 
   isApplyingCloudSync = true;
   try {
@@ -658,6 +665,11 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
     saveRoomsMap(rooms, { quiet: true }); // bản này vừa tải từ máy chủ về, máy đầy thì vẫn không mất
   } finally {
     isApplyingCloudSync = false;
+  }
+  if (resendQrOf) {
+    qrResentRooms.add(code);
+    markRoomDirty('memberQrs', resendQrOf);
+    saveState();
   }
   return true;
 }
