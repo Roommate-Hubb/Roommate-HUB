@@ -6,7 +6,63 @@
 let rcMentionOpen = false;
 let rcMentionIndex = 0;
 let rcMentionCandidates = [];
-let rcUnreadCount = 0;
+
+// Mã các tin chưa xem của đúng người + phòng đang mở. Lưu trên máy để tải lại trang không mất chấm đỏ.
+const RC_UNREAD_KEY = 'rmh_chat_unread_v1';
+let rcUnreadIds = new Set();
+let rcUnreadScope = '';
+let rcRenderedScope = ''; // khung chat đang hiện tin của ai, phòng nào
+
+function getRoomChatUnread() {
+  const scope = getPendingScopeKey();
+  if (scope !== rcUnreadScope) {
+    rcUnreadScope = scope;
+    rcUnreadIds = new Set();
+    try {
+      const saved = JSON.parse(localStorage.getItem(RC_UNREAD_KEY));
+      if (scope && saved.scope === scope) rcUnreadIds = new Set(saved.ids);
+    } catch (e) {}
+  }
+  return rcUnreadIds;
+}
+
+function saveRoomChatUnread() {
+  try {
+    localStorage.setItem(RC_UNREAD_KEY, JSON.stringify({ scope: rcUnreadScope, ids: [...rcUnreadIds] }));
+  } catch (e) {} // máy đầy: chấm đỏ vẫn hiện, chỉ không nhớ qua lần tải lại trang
+}
+
+// So phòng vừa tải về với bản máy này đang có để biết tin nào của người khác mới tới
+function trackIncomingRoomChat(before) {
+  const unread = getRoomChatUnread();
+  const list = (Array.isArray(state.roomChatMessages) ? state.roomChatMessages : []).filter(m => m && m.id);
+  const ids = new Set(list.map(m => m.id));
+  unread.forEach(id => { if (!ids.has(id)) unread.delete(id); }); // đoạn chat vừa được làm mới
+  // Vừa vào phòng (máy chưa có bản nào của phòng này) thì tin có từ trước không phải tin mới
+  if (currentUser && before && before.roomCode === state.roomCode && Number(before.version || 0)) {
+    const had = new Set((before.roomChatMessages || []).map(m => m && m.id));
+    const myPhone = normalizePhone(currentUser.phone);
+    list.forEach(m => {
+      if (!had.has(m.id) && m.senderPhone !== myPhone && m.text !== RC_WELCOME_TEXT) unread.add(m.id);
+    });
+  }
+  saveRoomChatUnread();
+}
+
+function markRoomChatRead() {
+  const unread = getRoomChatUnread();
+  if (unread.size) {
+    unread.clear();
+    saveRoomChatUnread();
+  }
+  const newMsgBtn = document.getElementById('rcNewMsgBtn');
+  if (newMsgBtn) newMsgBtn.remove();
+  updateRoomChatBadge();
+}
+
+function isRoomChatAtBottom(box) {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+}
 
 function getRoomChatMessages() {
   if (!Array.isArray(state.roomChatMessages)) {
@@ -104,7 +160,8 @@ function pushRoomChatMessage(msg) {
     state.roomChatMessages = list.slice(list.length - 120);
   }
   if (state.activeTab !== 'roomchat') {
-    rcUnreadCount += 1;
+    getRoomChatUnread().add(msg.id);
+    saveRoomChatUnread();
     updateRoomChatBadge();
   }
   saveState();
@@ -115,11 +172,12 @@ function pushRoomChatMessage(msg) {
 function updateRoomChatBadge() {
   const desktopBadge = document.getElementById('roomChatUnreadDesktop');
   const mobileBadge = document.getElementById('roomChatUnreadMobile');
-  const show = rcUnreadCount > 0 && state && state.activeTab !== 'roomchat';
+  const count = state ? getRoomChatUnread().size : 0;
+  const show = count > 0 && state.activeTab !== 'roomchat';
   [desktopBadge, mobileBadge].forEach(el => {
     if (!el) return;
     if (show) {
-      el.textContent = rcUnreadCount > 9 ? '9+' : String(rcUnreadCount);
+      el.textContent = count > 9 ? '9+' : String(count);
       el.classList.remove('hidden');
     } else {
       el.classList.add('hidden');
@@ -458,10 +516,11 @@ function triggerRoomChatBotReply(rawMessage) {
 }
 
 function renderFundReportCardHtml(msg) {
-  const d = msg.data || buildFundReportSnapshot();
-  const hasUnpaid = Array.isArray(d.unpaid) && d.unpaid.length > 0;
+  const d = msg.data && typeof msg.data === 'object' ? msg.data : buildFundReportSnapshot();
+  const unpaid = (Array.isArray(d.unpaid) ? d.unpaid : []).filter(u => u && typeof u === 'object');
+  const hasUnpaid = unpaid.length > 0;
   const rowsHtml = hasUnpaid
-    ? d.unpaid.map(u => `
+    ? unpaid.map(u => `
         <div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100 last:border-0">
           <div class="min-w-0">
             <span class="text-xs font-bold text-slate-900 truncate block">${escapeHtml(u.name)}</span>
@@ -492,7 +551,7 @@ function renderFundReportCardHtml(msg) {
           </div>
         </div>
         <span class="text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${hasUnpaid ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">
-          ${hasUnpaid ? `${d.unpaid.length} bạn chưa đóng` : ((Number(d.grandTotal || d.curTotal || 0) > 0) ? 'Đủ 100%' : 'Chưa có khoản chi')}
+          ${hasUnpaid ? `${unpaid.length} bạn chưa đóng` : ((Number(d.grandTotal || d.curTotal || 0) > 0) ? 'Đủ 100%' : 'Chưa có khoản chi')}
         </span>
       </div>
       <div class="p-3.5">
@@ -519,9 +578,11 @@ function renderFundReportCardHtml(msg) {
 }
 
 function renderChoresReportCardHtml(msg) {
-  const d = msg.data || buildChoresReportSnapshot();
-  const items = Array.isArray(d.items) ? d.items : [];
-  const todayItem = items.find(i => i.isToday) || items[0];
+  const d = msg.data && typeof msg.data === 'object' ? msg.data : buildChoresReportSnapshot();
+  const items = (Array.isArray(d.items) ? d.items : []).filter(i => i && typeof i === 'object');
+  // Thẻ cũ được xem lại vào ngày khác nên "hôm nay" phải tính lúc hiện, không lấy giá trị lưu lúc gửi
+  const isToday = i => i.date === isoDate(0);
+  const todayItem = items.find(isToday) || items[0];
   const restItems = items.filter(i => i !== todayItem).slice(0, 4);
 
   const bodyHtml = !items.length
@@ -531,7 +592,7 @@ function renderChoresReportCardHtml(msg) {
         <div class="p-3 rounded-xl bg-brand-50/80 border border-brand-200/80 mb-2.5">
           <div class="flex items-center justify-between gap-2">
             <span class="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-brand-600 text-white">
-              ${todayItem.isToday ? 'Trực hôm nay' : escapeHtml(todayItem.dayLabel)}
+              ${isToday(todayItem) ? 'Trực hôm nay' : escapeHtml(todayItem.dayLabel)}
             </span>
             <span class="text-[11px] font-semibold ${todayItem.done ? 'text-emerald-700' : 'text-amber-700'}">
               ${todayItem.done ? 'Đã hoàn thành' : 'Chưa hoàn thành'}
@@ -567,7 +628,7 @@ function renderChoresReportCardHtml(msg) {
           </span>
           <p class="text-xs font-extrabold text-slate-900 truncate">Báo cáo lịch trực nhật phòng</p>
         </div>
-        <span class="text-[10px] font-semibold text-brand-700 shrink-0">${fmtDateVN(isoDate(0))}</span>
+        <span class="text-[10px] font-semibold text-brand-700 shrink-0">${fmtDateVN(msg.dateIso || isoDate(0))}</span>
       </div>
       <div class="p-3.5">
         ${bodyHtml}
@@ -684,10 +745,22 @@ function renderRoomChatMessages(scrollToBottom = false) {
     btn.onclick = () => setTab(btn.dataset.rcGoto);
   });
 
-  if (window.lucide) lucide.createIcons();
+  rcRenderedScope = getPendingScopeKey();
+  const isOpen = state.activeTab === 'roomchat';
+  const unseen = getRoomChatUnread().size;
   if (scrollToBottom) {
     requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+    if (isOpen) markRoomChatRead();
+  } else if (isOpen && unseen) {
+    // Đang đọc tin cũ: không kéo xuống, chỉ báo có tin mới ở dưới
+    const row = document.createElement('div');
+    row.id = 'rcNewMsgBtn';
+    row.className = 'sticky bottom-2 z-10 flex justify-center pointer-events-none';
+    row.innerHTML = `<button type="button" class="pointer-events-auto min-h-[40px] px-4 rounded-full bg-brand-600 text-white text-xs font-bold shadow-lg">${unseen} tin mới ↓</button>`;
+    row.firstElementChild.onclick = () => { box.scrollTop = box.scrollHeight; };
+    box.appendChild(row);
   }
+  if (window.lucide) lucide.createIcons();
 }
 
 function renderRoomChatSidePanel() {
@@ -869,16 +942,23 @@ function sendRoomChatText(rawText) {
   }
 }
 
-function renderRoomChat() {
-  if (state && state.activeTab === 'roomchat') {
-    rcUnreadCount = 0;
-    updateRoomChatBadge();
-  }
-  renderRoomChatMessages(true);
+// keepPlace: vẽ lại vì có dữ liệu mới, không phải vừa mở tab. Người đang đọc tin cũ thì giữ nguyên chỗ đang đọc.
+function renderRoomChat(keepPlace = false) {
+  const box = document.getElementById('roomChatMessages');
+  const reading = keepPlace && !!box && rcRenderedScope === getPendingScopeKey() && !isRoomChatAtBottom(box);
+  const place = reading ? box.scrollTop : 0;
+  renderRoomChatMessages(!reading);
+  if (reading) box.scrollTop = place;
   renderRoomChatSidePanel();
 }
 
 function initRoomChatEvents() {
+  const box = document.getElementById('roomChatMessages');
+  if (box) {
+    box.addEventListener('scroll', () => {
+      if (state && state.activeTab === 'roomchat' && getRoomChatUnread().size && isRoomChatAtBottom(box)) markRoomChatRead();
+    }, { passive: true });
+  }
   const form = document.getElementById('roomChatForm');
   const input = document.getElementById('roomChatInput');
 

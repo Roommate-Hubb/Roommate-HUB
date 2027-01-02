@@ -19,7 +19,9 @@ function monthKey(offsetMonths = 0) {
 function normalizePhone(phone) {
   const digits = String(phone || '').replace(/\D/g, '');
   if (!digits) return '';
-  if (digits.startsWith('84') && digits.length >= 10) return '0' + digits.slice(2);
+  // Cùng luật với normalizePhoneServer_ trong Code.gs. Có người ghi +84 (0)901..., tức là thừa số 0 sau mã nước.
+  if (digits.startsWith('840') && digits.length === 12) return digits.slice(2);
+  if (digits.startsWith('84') && digits.length === 11) return '0' + digits.slice(2);
   return digits;
 }
 
@@ -706,6 +708,5 @@ function sanitizeSafeImageSrc(val) {
   const s = String(val || '').trim();
   if (!s) return '';
   if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(s)) return s;
-  if (/^https:\/\/[^\s"'<>]+$/i.test(s)) return s;
   return '';
 }

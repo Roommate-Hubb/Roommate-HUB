@@ -5,7 +5,7 @@
 const PROOF_IMAGE_NAME = /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i;
 
 function computeMemberStats(monthFilter = 'all') {
-  const stats = {};
+  const stats = Object.create(null);
   state.members.forEach(m => {
     stats[m.id] = { owes: 0, paid: 0, fronted: 0, pendingCount: 0, pendingAmount: 0, unpaidItems: [] };
   });
@@ -54,7 +54,7 @@ function resolveNoteBuyerName(note) {
 function computeNoteReport(monthFilter = monthKey(0)) {
   const notes = state.quickNotes.filter(n => monthFilter === 'all' || (n.date || '').startsWith(monthFilter));
   const total = notes.reduce((s, n) => s + n.amount, 0);
-  const byBuyer = {};
+  const byBuyer = Object.create(null);
   notes.forEach(n => {
     const name = resolveNoteBuyerName(n);
     byBuyer[name] = (byBuyer[name] || 0) + n.amount;
@@ -85,22 +85,52 @@ const NOTE_COMMON_PHRASES = [
 // Tên người đồng thời là từ thường: đứng một mình, viết thường thì coi là tên món, không phải người
 const NOTE_COMMON_WORDS = new Set('an anh bắc bảo bình châu chi cúc dung đào đông đức em gia giang hà hạ hải hằng hiếu hoa hòa hồng hương khoa kim lan lê liên linh long lý mai mận minh mơ mỹ na nam nga ngân ngọc nhật nhung phú phương quang quý sang sen sơn tài tâm thanh thảo thắng thơm thu thủy toàn trang trúc trung tùng vân vi việt xuân yến'.split(' '));
 
+// Safari trên iOS 16.3 trở xuống không hiểu cú pháp (?<!...) và làm hỏng cả trang, nên việc
+// "không đứng ngay sau chữ cái hay chữ số" được kiểm tra bằng các hàm dưới đây.
+const NOTE_AFTER_WORD = /[\p{L}\p{N}]$/u;
+const NOTE_AFTER_WORD_DASH = /[\p{L}\p{N}-]$/u;
+
+/** Mọi chỗ khớp re trong text mà ký tự ngay trước không khớp notAfter */
+function matchesNotAfter(re, text, notAfter = NOTE_AFTER_WORD) {
+  const found = [];
+  const scan = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`);
+  let m;
+  while ((m = scan.exec(text)) !== null) {
+    if (notAfter.test(text.slice(Math.max(0, m.index - 2), m.index))) {
+      scan.lastIndex = m.index + (text.codePointAt(m.index) > 0xFFFF ? 2 : 1); // chỗ này không tính, tìm tiếp từ ký tự sau
+    } else {
+      found.push(m);
+    }
+  }
+  return found;
+}
+const hasNotAfter = (re, text, notAfter) => matchesNotAfter(re, text, notAfter).length > 0;
+/** Thay mọi chỗ khớp như trên bằng chuỗi cố định */
+function replaceNotAfter(re, text, replacement) {
+  let out = '';
+  let from = 0;
+  matchesNotAfter(re, text).forEach(m => {
+    out += text.slice(from, m.index) + replacement;
+    from = m.index + m[0].length;
+  });
+  return out + text.slice(from);
+}
+
 /**
  * Tìm những người được nhắc là người trả tiền trong câu note.
  * markedText: câu note đã thay mỗi số tiền bằng dấu ¤.
  * Trả về { people: [{ m, ranges }], unsure }. unsure = chỉ thấy tên người mua cùng, chưa rõ ai trả.
  */
 function findNoteBuyers(markedText, members) {
-  const L = '(?<![\\p{L}\\p{N}])';
   const R = '(?![\\p{L}\\p{N}])';
   const payVerb = new RegExp(`^\\s*[,:-]?\\s*(?:(?:đã|vừa|mới|đi)\\s+)*(?:mua|trả|tra|ứng|ung|chi|đóng|dong|góp|gop|gửi|gui|nạp|đặt|thanh\\s*toán|thanh\\s*toan)${R}`, 'iu');
-  const timeWords = new RegExp(`${L}(?:(?:hôm|hom)\\s+(?:nay|qua|kia)|(?:sáng|trưa|chiều|tối|đêm)(?:\\s+(?:nay|qua))?|(?:tuần|tháng)\\s+(?:này|trước)|(?:vừa|mới)\\s+(?:nãy|rồi|xong)|(?:ngày\\s+)?\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?|chủ\\s+nhật|thứ\\s+(?:hai|ba|tư|năm|sáu|bảy|\\d))${R}`, 'giu');
+  const timeWords = new RegExp(`(?:(?:hôm|hom)\\s+(?:nay|qua|kia)|(?:sáng|trưa|chiều|tối|đêm)(?:\\s+(?:nay|qua))?|(?:tuần|tháng)\\s+(?:này|trước)|(?:vừa|mới)\\s+(?:nãy|rồi|xong)|(?:ngày\\s+)?\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?|chủ\\s+nhật|thứ\\s+(?:hai|ba|tư|năm|sáu|bảy|\\d))${R}`, 'giu');
   // Đứng ngay sau các chữ này thì là món hoặc người NHẬN, không phải người trả
-  const notBuyerBefore = new RegExp(`${L}(?:mua|bán|đổi|thay|trả|nợ|đưa|gửi|chuyển|cho|hộ|giúp|giùm|dùm|tặng|mừng|đón|thăm|sinh\\s+nhật)\\s*$`, 'iu');
-  const buyerBefore = new RegExp(`${L}(?:của|cua|do|bởi|boi)\\s*$`, 'iu');
-  const withBefore = new RegExp(`(?:${L}(?:và|va|cùng|cung|với|voi)|&)\\s*$`, 'iu');
+  const notBuyerBefore = new RegExp(`(?:mua|bán|đổi|thay|trả|nợ|đưa|gửi|chuyển|cho|hộ|giúp|giùm|dùm|tặng|mừng|đón|thăm|sinh\\s+nhật)\\s*$`, 'iu');
+  const buyerBefore = /(?:của|cua|do|bởi|boi)\s*$/iu;
+  const withBefore = /(?:và|va|cùng|cung|với|voi)\s*$/iu;
   const isShouting = !/\p{Ll}/u.test(markedText);
-  const phrases = [...markedText.matchAll(new RegExp(`${L}(?:${NOTE_COMMON_PHRASES})${R}`, 'giu'))].map(x => [x.index, x.index + x[0].length]);
+  const phrases = matchesNotAfter(new RegExp(`(?:${NOTE_COMMON_PHRASES})${R}`, 'giu'), markedText).map(x => [x.index, x.index + x[0].length]);
 
   const hits = [];
   members.forEach(m => {
@@ -108,8 +138,8 @@ function findNoteBuyers(markedText, members) {
     // "Nguyễn Văn An" -> nhận cả "Nguyễn Văn An", "Văn An" và "An"
     const forms = parts.map((_, i) => parts.slice(i)).filter(f => f.length > 1 || f[0].length >= 2);
     if (!forms.length) return;
-    const re = new RegExp(`${L}((?:anh|chị|chi|bạn|ban|em)\\s+)?(${forms.map(f => f.map(escapeRegex).join('\\s+')).join('|')})${R}`, 'giu');
-    for (const x of markedText.matchAll(re)) {
+    const re = new RegExp(`((?:anh|chị|chi|bạn|ban|em)\\s+)?(${forms.map(f => f.map(escapeRegex).join('\\s+')).join('|')})${R}`, 'giu');
+    for (const x of matchesNotAfter(re, markedText)) {
       hits.push({ m, title: !!x[1], word: x[2], full: /\s/.test(x[2]), start: x.index, end: x.index + x[0].length, nameStart: x.index + (x[1] || '').length });
     }
   });
@@ -124,17 +154,17 @@ function findNoteBuyers(markedText, members) {
     const after = markedText.slice(h.end);
     const sure = h.title || h.full;
     if (!sure && phrases.some(p => p[0] < h.end && h.nameStart < p[1])) return;
-    if (notBuyerBefore.test(before)) return;
-    const lead = before.replace(timeWords, ' ');
+    if (hasNotAfter(notBuyerBefore, before)) return;
+    const lead = replaceNotAfter(timeWords, before, ' ');
     const isFirst = /^[\s,.:;-]*$/.test(lead);
     const isCapital = !isShouting && !isFirst && /^\p{Lu}/u.test(h.word);
     const isName = sure || isCapital || !NOTE_COMMON_WORDS.has(h.word.toLowerCase());
     const atEnd = /^[\s]*(?:$|[¤,.;:-])/.test(after);
     const nothingElse = isFirst && !after.replace(/[¤\s,.:;-]/g, '');
     if (payVerb.test(after)) payers.push(h);
-    else if (withBefore.test(before)) { if (isName) partners.push(h); }
+    else if (hasNotAfter(withBefore, before) || /&\s*$/.test(before)) { if (isName) partners.push(h); }
     else if (isFirst) { if (isName || !nothingElse || /^\p{Lu}/u.test(h.word)) payers.push(h); }
-    else if (isName && (atEnd || buyerBefore.test(before) || /[¤,;][\s,.:;-]*$/.test(before))) payers.push(h);
+    else if (isName && (atEnd || hasNotAfter(buyerBefore, before) || /[¤,;][\s,.:;-]*$/.test(before))) payers.push(h);
   });
 
   const people = [];
@@ -161,24 +191,24 @@ function parseQuickNote(rawText) {
   const candidates = [];
   const patterns = [
     {
-      re: /(?<![\p{L}\p{N}])(nửa|nua)\s*(tr|triệu|trieu)(?![\p{L}\p{N}])/giu,
+      re: /(nửa|nua)\s*(tr|triệu|trieu)(?![\p{L}\p{N}])/giu,
       calc: () => 500000,
       priority: 4
     },
     {
       // "1 triệu rưỡi", "2tr rưỡi"
-      re: /(?<![\p{L}\p{N}])(\d+)\s*(?:triệu|trieu|tr)\s*(?:rưỡi|ruoi)(?![\p{L}\p{N}])/giu,
+      re: /(\d+)\s*(?:triệu|trieu|tr)\s*(?:rưỡi|ruoi)(?![\p{L}\p{N}])/giu,
       calc: m => parseInt(m[1], 10) * 1000000 + 500000,
       priority: 4
     },
     {
       // "1tr500k", "1 triệu 200 nghìn"
-      re: /(?<![\p{L}\p{N}])(\d+)\s*(?:triệu|trieu|tr)\s*(\d{1,3})\s*(?:k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}])/giu,
+      re: /(\d+)\s*(?:triệu|trieu|tr)\s*(\d{1,3})\s*(?:k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}])/giu,
       calc: m => parseInt(m[1], 10) * 1000000 + parseInt(m[2], 10) * 1000,
       priority: 4
     },
     {
-      re: /(?<![\p{L}\p{N}])(\d+)\s*(tr|triệu|trieu)(\d{1,3})(?![\p{L}\p{N}])/giu,
+      re: /(\d+)\s*(tr|triệu|trieu)(\d{1,3})(?![\p{L}\p{N}])/giu,
       calc: m => {
         const major = parseInt(m[1], 10) * 1000000;
         const fracStr = m[3];
@@ -188,7 +218,7 @@ function parseQuickNote(rawText) {
       priority: 4
     },
     {
-      re: /(?<![\p{L}\p{N}])(\d+)\s*(k|nghìn|nghin|ngàn|ngan)(\d{1,2})(?![\p{L}\p{N}])/giu,
+      re: /(\d+)\s*(k|nghìn|nghin|ngàn|ngan)(\d{1,2})(?![\p{L}\p{N}])/giu,
       calc: m => {
         const major = parseInt(m[1], 10) * 1000;
         const fracStr = m[3];
@@ -198,30 +228,32 @@ function parseQuickNote(rawText) {
       priority: 4
     },
     {
-      re: /(?<![\p{L}\p{N}-])(\d+(?:[.,]\d+)*)\s*(tr|triệu|trieu)(?![\p{L}\p{N}-])/giu,
+      re: /(\d+(?:[.,]\d+)*)\s*(tr|triệu|trieu)(?![\p{L}\p{N}-])/giu,
       calc: m => {
         const s = m[1];
         const num = /^\d{1,3}(?:[.,]\d{3})+$/.test(s) ? parseInt(s.replace(/[.,]/g, ''), 10) : parseFloat(s.replace(',', '.'));
         return Number.isFinite(num) ? Math.round(num * 1000000) : 0;
       },
+      notAfter: NOTE_AFTER_WORD_DASH,
       priority: 3
     },
     {
-      re: /(?<![\p{L}\p{N}-])(\d+(?:[.,]\d+)*)\s*(k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}-])/giu,
+      re: /(\d+(?:[.,]\d+)*)\s*(k|nghìn|nghin|ngàn|ngan)(?![\p{L}\p{N}-])/giu,
       calc: m => {
         const s = m[1];
         const num = /^\d{1,3}(?:[.,]\d{3})+$/.test(s) ? parseInt(s.replace(/[.,]/g, ''), 10) : parseFloat(s.replace(',', '.'));
         return Number.isFinite(num) ? Math.round(num * 1000) : 0;
       },
+      notAfter: NOTE_AFTER_WORD_DASH,
       priority: 3
     },
     {
-      re: /(?<![\p{L}\p{N}])(\d{1,3}(?:[.,]\d{3})+|\d{4,})\s*(đ|vnđ|vnd)?(?![\p{L}\p{N}])/giu,
+      re: /(\d{1,3}(?:[.,]\d{3})+|\d{4,})\s*(đ|vnđ|vnd)?(?![\p{L}\p{N}])/giu,
       calc: m => parseInt(m[1].replace(/[.,]/g, ''), 10),
       priority: 2
     },
     {
-      re: /(?<![\p{L}\p{N}])(\d{1,3})\s*(đ|vnđ|vnd)(?![\p{L}\p{N}])/giu,
+      re: /(\d{1,3})\s*(đ|vnđ|vnd)(?![\p{L}\p{N}])/giu,
       calc: m => parseInt(m[1], 10),
       priority: 1
     }
@@ -230,18 +262,17 @@ function parseQuickNote(rawText) {
   // Các con số KHÔNG phải tiền: số điện thoại, ngày tháng, năm
   const notMoneyRanges = [];
   [
-    /(?<![\p{L}\p{N}+])(?:\+?84|0)(?:[\s.-]?\d){9}(?![\p{L}\p{N}])/giu,
-    /(?<![\p{L}\p{N}])\d{4}[/-]\d{1,2}[/-]\d{1,2}(?![\p{L}\p{N}])/giu,
-    /(?<![\p{L}\p{N}])\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}(?![\p{L}\p{N}])/giu,
-    /(?<![\p{L}\p{N}])(?:0?[1-9]|1[0-2])\s*[/-]\s*(?:19|20)\d{2}(?![\p{L}\p{N}])/giu,
-    /(?<![\p{L}\p{N}])năm\s+(?:19|20)\d{2}(?![\p{L}\p{N}])/giu
-  ].forEach(re => {
-    for (const x of text.matchAll(re)) notMoneyRanges.push([x.index, x.index + x[0].length]);
+    [/(?:\+?84|0)(?:[\s.-]?\d){9}(?![\p{L}\p{N}])/giu, /[\p{L}\p{N}+]$/u],
+    [/\d{4}[/-]\d{1,2}[/-]\d{1,2}(?![\p{L}\p{N}])/giu],
+    [/\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}(?![\p{L}\p{N}])/giu],
+    [/(?:0?[1-9]|1[0-2])\s*[/-]\s*(?:19|20)\d{2}(?![\p{L}\p{N}])/giu],
+    [/năm\s+(?:19|20)\d{2}(?![\p{L}\p{N}])/giu]
+  ].forEach(([re, notAfter]) => {
+    for (const x of matchesNotAfter(re, text, notAfter)) notMoneyRanges.push([x.index, x.index + x[0].length]);
   });
 
   for (const p of patterns) {
-    let match;
-    while ((match = p.re.exec(text)) !== null) {
+    for (const match of matchesNotAfter(p.re, text, p.notAfter)) {
       const val = p.calc(match);
       const start = match.index;
       const end = start + match[0].length;
@@ -271,7 +302,7 @@ function parseQuickNote(rawText) {
 
   // "2 x 15k", "3 hộp sữa x 25k", "35k x 3": nhân số lượng với giá
   nonOverlapping.forEach(c => {
-    const before = text.slice(0, c.index).match(/(?<![\p{L}\p{N}.,/])(\d{1,3})(?![\p{L}\p{N}.,/])([^\d,;]*?)(\s*[x×*]\s*)$/iu);
+    const before = matchesNotAfter(/(\d{1,3})(?![\p{L}\p{N}.,/])([^\d,;]*?)(\s*[x×*]\s*)$/iu, text.slice(0, c.index), /[\p{L}\p{N}.,/]$/u)[0];
     const after = text.slice(c.end).match(/^\s*[x×*]\s*(\d{1,3})(?![\p{L}\p{N}/]|[.,]\d)/iu);
     if (before && Number(before[1]) > 0) {
       c.amount *= Number(before[1]);
@@ -300,14 +331,13 @@ function parseQuickNote(rawText) {
     if (plainMoneyCands.length >= 2) return { error: 'ambiguous_amount' };
   }
   if (chosenCands.length >= 2) {
-    const L = '(?<![\\p{L}\\p{N}])';
     let probe = text;
     [...chosenCands].sort((a, b) => b.index - a.index).forEach(c => {
       probe = probe.slice(0, c.index) + ' ¤ ' + probe.slice(c.end);
     });
-    const notSum = new RegExp(`${L}(?:thối|thoi lai|trả lại|tra lai|giảm|giam gia|bớt|còn|khuyến mãi)(?:\\s+\\p{L}+){0,2}\\s*¤`, 'iu');
-    const typoTr = new RegExp(`${L}\\d+\\s+tr\\s+tr\\p{L}`, 'iu');
-    if (notSum.test(probe) || typoTr.test(text)) return { error: 'ambiguous_amount' };
+    const notSum = /(?:thối|thoi lai|trả lại|tra lai|giảm|giam gia|bớt|còn|khuyến mãi)(?:\s+\p{L}+){0,2}\s*¤/iu;
+    const typoTr = /\d+\s+tr\s+tr\p{L}/iu;
+    if (hasNotAfter(notSum, probe) || hasNotAfter(typoTr, text)) return { error: 'ambiguous_amount' };
   }
   const amount = chosenCands.reduce((sum, c) => sum + c.amount, 0);
   if (!isValidMoneyAmount(amount)) {
@@ -356,26 +386,24 @@ function parseQuickNote(rawText) {
   let item = markedText;
   if (found.people.length === 1) {
     [...found.people[0].ranges].sort((a, b) => b[0] - a[0]).forEach(([a, b]) => {
-      item = item.slice(0, a).replace(/(?<![\p{L}\p{N}])(?:của|cua|do|bởi|boi)\s*$/iu, '') + ' ' + item.slice(b);
+      item = replaceNotAfter(/(?:của|cua|do|bởi|boi)\s*$/iu, item.slice(0, a), '') + ' ' + item.slice(b);
     });
   }
   // Bỏ "giá/hết/tổng" khi đứng ngay trước số tiền (giữ lại "giá đỗ", "đồ gia dụng", "tổng vệ sinh")
-  item = item
-    .replace(/(?<![\p{L}\p{N}])(?:giá|gia|hết|het|tổng|tong)(?:\s+(?:cộng|là))?\s*¤/giu, ' ')
+  item = replaceNotAfter(/(?:giá|gia|hết|het|tổng|tong)(?:\s+(?:cộng|là))?\s*¤/giu, item, ' ')
     .replace(/¤/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (found.people.length === 1) item = item.replace(/\s+(?:mua|trả|ứng|chi|đóng|góp)$/iu, '');
   let noteDate = isoDate(0);
-  if (/(?<![\p{L}\p{N}])(hôm qua|hom qua)(?![\p{L}\p{N}])/iu.test(text)) {
+  if (hasNotAfter(/(hôm qua|hom qua)(?![\p{L}\p{N}])/iu, text)) {
     noteDate = isoDate(-1);
-  } else if (/(?<![\p{L}\p{N}])(hôm kia|hom kia)(?![\p{L}\p{N}])/iu.test(text)) {
+  } else if (hasNotAfter(/(hôm kia|hom kia)(?![\p{L}\p{N}])/iu, text)) {
     noteDate = isoDate(-2);
-  } else if (/(?<![\p{L}\p{N}])(tuần trước|tuan truoc)(?![\p{L}\p{N}])/iu.test(text)) {
+  } else if (hasNotAfter(/(tuần trước|tuan truoc)(?![\p{L}\p{N}])/iu, text)) {
     noteDate = isoDate(-7);
   }
-  item = item
-    .replace(/(?<![\p{L}\p{N}])(hôm nay|hom nay|hôm qua|hom qua|hôm kia|hom kia|tuần trước|tuan truoc)(?![\p{L}\p{N}])/giu, '')
+  item = replaceNotAfter(/(hôm nay|hom nay|hôm qua|hom qua|hôm kia|hom kia|tuần trước|tuan truoc)(?![\p{L}\p{N}])/giu, item, '')
     .replace(/\s+/g, ' ')
     .trim();
   item = item.replace(/^[,.\-:\s]+|[,.\-:\s]+$/g, '');
@@ -618,7 +646,7 @@ function renderFund() {
             </div>
             <div class="text-right shrink-0 flex flex-col items-end gap-1">
               <p class="text-sm font-extrabold text-slate-900">${fmtVND(exp.amount)}</p>
-              ${canCurrentUserDeleteExpense(exp) ? `<button data-delete-exp="${exp.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
+              ${canCurrentUserDeleteExpense(exp) ? `<button data-delete-exp="${escapeHtml(exp.id)}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
             </div>
           </div>
           ${(() => {
@@ -646,19 +674,19 @@ function renderFund() {
               let actionHtml = '';
               if (status === 'paid') {
                 actionHtml = proof && (proof.proofImage || proof.note || proof.proofFileName)
-                  ? `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[30px] px-2 py-1 rounded-lg bg-brand-100 text-brand-800 text-[11px] font-bold hover:bg-brand-200 inline-flex items-center gap-1" title="Xem biên lai đã duyệt"><i data-lucide="file-check-2" class="w-3 h-3"></i> Biên lai</button>`
+                  ? `<button data-pay-qr="${escapeHtml(exp.id)}|${pidAttr}" class="shrink-0 min-h-[30px] px-2 py-1 rounded-lg bg-brand-100 text-brand-800 text-[11px] font-bold hover:bg-brand-200 inline-flex items-center gap-1" title="Xem biên lai đã duyệt"><i data-lucide="file-check-2" class="w-3 h-3"></i> Biên lai</button>`
                   : `<span class="text-[11px] font-bold text-brand-700 shrink-0 px-1">Đã đóng</span>`;
               } else if (status === 'pending') {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-amber-700 text-white text-[11px] font-bold hover:bg-amber-800 inline-flex items-center gap-1 shadow-sm"><i data-lucide="${canVerify ? 'check-circle-2' : 'clock'}" class="w-3.5 h-3.5"></i> ${canVerify ? 'Duyệt CK' : 'Chờ duyệt'}</button>`;
+                actionHtml = `<button data-pay-qr="${escapeHtml(exp.id)}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-amber-700 text-white text-[11px] font-bold hover:bg-amber-800 inline-flex items-center gap-1 shadow-sm"><i data-lucide="${canVerify ? 'check-circle-2' : 'clock'}" class="w-3.5 h-3.5"></i> ${canVerify ? 'Duyệt CK' : 'Chờ duyệt'}</button>`;
               } else if (status === 'rejected') {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 inline-flex items-center gap-1"><i data-lucide="upload" class="w-3.5 h-3.5"></i> Gửi lại</button>`;
+                actionHtml = `<button data-pay-qr="${escapeHtml(exp.id)}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 inline-flex items-center gap-1"><i data-lucide="upload" class="w-3.5 h-3.5"></i> Gửi lại</button>`;
               } else {
-                actionHtml = `<button data-pay-qr="${exp.id}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-brand-600 text-white text-[11px] font-bold hover:bg-brand-700 inline-flex items-center gap-1"><i data-lucide="qr-code" class="w-3.5 h-3.5"></i> Trả</button>`;
+                actionHtml = `<button data-pay-qr="${escapeHtml(exp.id)}|${pidAttr}" class="shrink-0 min-h-[32px] sm:min-h-0 px-2.5 py-1 rounded-lg bg-brand-600 text-white text-[11px] font-bold hover:bg-brand-700 inline-flex items-center gap-1"><i data-lucide="qr-code" class="w-3.5 h-3.5"></i> Trả</button>`;
               }
 
               return `
                 <div class="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-xl border text-xs transition ${boxCls}">
-                  <button data-toggle-paid="${exp.id}|${pidAttr}" class="flex-1 min-h-[32px] sm:min-h-[26px] text-left min-w-0 py-0.5">
+                  <button data-toggle-paid="${escapeHtml(exp.id)}|${pidAttr}" class="flex-1 min-h-[32px] sm:min-h-[26px] text-left min-w-0 py-0.5">
                     <span class="block break-words leading-snug font-medium">${iconTxt} ${escapeHtml(pm.name)}</span>
                     ${isCustomSplit ? `<span class="block text-[10px] opacity-80 truncate num-tabular">${fmtVND(share)}${weightVal ? ` (${escapeHtml(weightVal)} phần)` : ''}</span>` : ''}
                   </button>
@@ -677,7 +705,7 @@ function renderFund() {
             }
             return `
               ${activePids.length ? `<div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-1.5 sm:gap-2">${activePids.map(renderParticipantTile).join('')}</div>` : ''}
-              <details class="mt-2 group" data-paid-details="${exp.id}"${openPaidExpenseIds.has(exp.id) ? ' open' : ''}>
+              <details class="mt-2 group" data-paid-details="${escapeHtml(exp.id)}"${openPaidExpenseIds.has(exp.id) ? ' open' : ''}>
                 <summary class="cursor-pointer select-none inline-flex items-center gap-1.5 text-[11px] font-semibold text-brand-700 hover:text-brand-800 px-2.5 py-1 rounded-lg bg-brand-50/70 border border-brand-200/70">
                   <span>✓ Đã đóng (${paidPids.length}/${exp.participants.length} người)</span>
                   <span class="text-[10px] opacity-75">• Bấm xem chi tiết</span>
@@ -720,11 +748,8 @@ function renderFund() {
         }
 
         if (!exp.paidMap) exp.paidMap = {};
-        if (!exp.paidUpdatedAt) exp.paidUpdatedAt = {};
-        const nowTs = Date.now();
+        const nowTs = stampPaidChange(exp, pid);
         exp.paidMap[pid] = !exp.paidMap[pid];
-        exp.paidUpdatedAt[pid] = nowTs;
-        if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${exp.id}|${pid}`);
         if (!exp.paidMap[pid] && exp.paymentProofs && exp.paymentProofs[pid]) {
           exp.paymentProofs[pid].status = 'reverted';
           exp.paymentProofs[pid].updatedAt = nowTs;
@@ -775,9 +800,11 @@ function renderFund() {
 function renderNotes() {
   const buyerSel = document.getElementById('noteBuyerSelect');
   if (state.members.length) {
+    const chosen = buyerSel.value; // đang ghi dở mà có dữ liệu mới về thì giữ đúng người đã chọn
     buyerSel.innerHTML = state.members
-      .map(m => `<option value="${m.id}">${escapeHtml(m.name)}</option>`)
+      .map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
       .join('');
+    if (state.members.some(m => m.id === chosen)) buyerSel.value = chosen;
   } else {
     const fallbackName = currentUser ? currentUser.name : 'Bạn';
     buyerSel.innerHTML = `<option value="">${escapeHtml(fallbackName)}</option>`;
@@ -825,7 +852,7 @@ function renderNotes() {
       </div>
       <div class="flex items-center gap-2 shrink-0">
         <span class="text-xs font-extrabold text-brand-700">${fmtVND(n.amount)}</span>
-        <button data-del-note="${n.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
+        <button data-del-note="${escapeHtml(n.id)}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
       </div>
     </div>
   `).join('');
@@ -916,7 +943,9 @@ function openPayQrModal(expId, debtorId) {
                 <span class="truncate font-medium">${escapeHtml(existingProof.proofFileName)}</span>
                 ${existingProof.proofFileSize ? `<span class="text-[10px] text-slate-400 shrink-0">(${Math.max(1, Math.round(existingProof.proofFileSize / 1024))} KB)</span>` : ''}
               </div>
-              ${PROOF_IMAGE_NAME.test(existingProof.proofFileName)
+              ${existingProof.imageLost
+                ? '<p class="text-[11px] text-amber-700">Ảnh này không lưu được vì phòng đang có quá nhiều ảnh biên lai chờ duyệt. Nhờ người gửi chọn lại ảnh và gửi lại.</p>'
+                : PROOF_IMAGE_NAME.test(existingProof.proofFileName)
                 ? (status === 'paid' || existingProof.status === 'reverted' ? '<p class="text-[10px] text-slate-400">Ảnh đã được xóa sau khi duyệt xong để máy của cả phòng không bị đầy.</p>' : '')
                 : '<p class="text-[11px] text-amber-700">Web chỉ lưu được tên của tệp này, không lưu nội dung. Muốn xem biên lai thì nhờ người gửi chụp màn hình rồi gửi lại ảnh.</p>'}`
             : ''}
@@ -1112,10 +1141,18 @@ function openPayQrModal(expId, debtorId) {
   }
 
   const getLiveExp = () => (state && Array.isArray(state.expenses) ? state.expenses.find(e => e.id === expId) : null);
+  // Cửa sổ này có thể mở từ lâu: trước khi duyệt, từ chối hay hủy phải xem thông báo còn đang chờ không
+  const isStillPending = liveExp => {
+    if (getPaymentStatus(liveExp, debtorId) === 'pending') return true;
+    closeModal('payQrModal');
+    renderAll();
+    showToast('Người gửi đã hủy hoặc khoản này đã được xử lý.', 'error');
+    return false;
+  };
 
   const submitProofBtn = document.getElementById('submitTransferProofBtn');
   if (submitProofBtn) {
-    submitProofBtn.onclick = () => {
+    submitProofBtn.onclick = async () => {
       if (!canSubmitProof) {
         showToast('Chỉ người nợ, người nhận tiền, chủ phòng hoặc phó phòng mới được gửi thông báo chuyển khoản.', 'error');
         return;
@@ -1124,6 +1161,12 @@ function openPayQrModal(expId, debtorId) {
       if (!liveExp) {
         showToast('Khoản chi này vừa bị xóa hoặc không còn tồn tại.', 'error');
         closeModal('payQrModal');
+        return;
+      }
+      if (getPaymentStatus(liveExp, debtorId) === 'paid') {
+        showToast('Khoản này vừa được xác nhận đã đóng, không cần gửi lại.', 'dark');
+        closeModal('payQrModal');
+        renderAll();
         return;
       }
       const noteText = (document.getElementById('payTransferNote')?.value || '').trim();
@@ -1137,11 +1180,8 @@ function openPayQrModal(expId, debtorId) {
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
       const prevProof = liveExp.paymentProofs[debtorId];
       // Quan trọng: KHÔNG tự đánh dấu paidMap = true; giữ false để chờ chủ phòng duyệt
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
-      const submitTs = Date.now();
+      const submitTs = stampPaidChange(liveExp, debtorId);
       liveExp.paidMap[debtorId] = false;
-      liveExp.paidUpdatedAt[debtorId] = submitTs;
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       liveExp.paymentProofs[debtorId] = {
         status: 'pending',
         note: noteText,
@@ -1161,10 +1201,25 @@ function openPayQrModal(expId, debtorId) {
       }
       logHistory(`${debtor.name} gửi thông báo chuyển khoản ${fmtVND(share)} (${liveExp.title})${draftProofFileName ? ` kèm ${draftProofFileName}` : ''} — chờ chủ phòng duyệt.`);
       saveState();
-      if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
       closeModal('payQrModal');
       renderAll();
-      showToast('Đã gửi thông báo chuyển khoản kèm biên lai! Đang chờ chủ phòng xác nhận.', 'success');
+      if (!getActiveAppsScriptUrl()) {
+        showToast('Đã lưu thông báo chuyển khoản trên máy này. Đang chờ chủ phòng xác nhận.', 'success');
+        return;
+      }
+      showToast('Đã lưu trên máy này, đang gửi cho chủ phòng...', 'dark');
+      const lastToast = window.__toastTimer;
+      const sender = currentUser;
+      const sent = await flushPendingBeforeLeave(15000);
+      if (currentUser !== sender) return;
+      if (sent) {
+        showToast('Đã gửi thông báo chuyển khoản! Đang chờ chủ phòng xác nhận.', 'success');
+        return;
+      }
+      scheduleCloudRoomSync();
+      if (window.__toastTimer === lastToast) { // máy chủ báo lỗi riêng thì giữ nguyên thông báo đó
+        showToast('Thông báo chuyển khoản mới lưu trên máy này, chủ phòng chưa nhận được. Web sẽ tự gửi lại khi có mạng, bạn đừng xóa dữ liệu trình duyệt.', 'error');
+      }
     };
   }
 
@@ -1173,12 +1228,11 @@ function openPayQrModal(expId, debtorId) {
     cancelPendingBtn.onclick = () => {
       const liveExp = getLiveExp();
       if (!liveExp) { closeModal('payQrModal'); return; }
-      if (liveExp.paymentProofs) delete liveExp.paymentProofs[debtorId];
+      if (!isStillPending(liveExp)) return;
+      stampPaidChange(liveExp, debtorId);
+      delete liveExp.paymentProofs[debtorId];
       if (!liveExp.paidMap) liveExp.paidMap = {};
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
       liveExp.paidMap[debtorId] = false;
-      liveExp.paidUpdatedAt[debtorId] = Date.now();
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       logHistory(`${debtor.name} đã hủy thông báo chuyển khoản cho "${liveExp.title}".`);
       saveState();
       if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync();
@@ -1193,12 +1247,10 @@ function openPayQrModal(expId, debtorId) {
     approveBtn.onclick = () => {
       const liveExp = getLiveExp();
       if (!liveExp) { closeModal('payQrModal'); return; }
+      if (!isStillPending(liveExp)) return;
       if (!liveExp.paidMap) liveExp.paidMap = {};
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
-      const approveTs = Date.now();
+      const approveTs = stampPaidChange(liveExp, debtorId);
       liveExp.paidMap[debtorId] = true;
-      liveExp.paidUpdatedAt[debtorId] = approveTs;
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       const now = new Date();
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
       if (liveExp.paymentProofs && liveExp.paymentProofs[debtorId]) {
@@ -1223,13 +1275,11 @@ function openPayQrModal(expId, debtorId) {
     rejectBtn.onclick = () => {
       const liveExp = getLiveExp();
       if (!liveExp) { closeModal('payQrModal'); return; }
+      if (!isStillPending(liveExp)) return;
       const reason = (document.getElementById('rejectReasonInput')?.value || '').trim() || 'Chưa nhận được tiền trong tài khoản.';
       if (!liveExp.paidMap) liveExp.paidMap = {};
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
-      const rejectTs = Date.now();
+      const rejectTs = stampPaidChange(liveExp, debtorId);
       liveExp.paidMap[debtorId] = false;
-      liveExp.paidUpdatedAt[debtorId] = rejectTs;
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       if (!liveExp.paymentProofs) liveExp.paymentProofs = {};
       if (!liveExp.paymentProofs[debtorId]) liveExp.paymentProofs[debtorId] = {};
       liveExp.paymentProofs[debtorId].status = 'rejected';
@@ -1250,11 +1300,8 @@ function openPayQrModal(expId, debtorId) {
       const liveExp = getLiveExp();
       if (!liveExp) { closeModal('payQrModal'); return; }
       if (!liveExp.paidMap) liveExp.paidMap = {};
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
-      const directTs = Date.now();
+      const directTs = stampPaidChange(liveExp, debtorId);
       liveExp.paidMap[debtorId] = true;
-      liveExp.paidUpdatedAt[debtorId] = directTs;
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       const now = new Date();
       const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} • ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
       if (!liveExp.paymentProofs) liveExp.paymentProofs = {};
@@ -1280,11 +1327,8 @@ function openPayQrModal(expId, debtorId) {
       const liveExp = getLiveExp();
       if (!liveExp) { closeModal('payQrModal'); return; }
       if (!liveExp.paidMap) liveExp.paidMap = {};
-      if (!liveExp.paidUpdatedAt) liveExp.paidUpdatedAt = {};
-      const revertTs = Date.now();
+      const revertTs = stampPaidChange(liveExp, debtorId);
       liveExp.paidMap[debtorId] = false;
-      liveExp.paidUpdatedAt[debtorId] = revertTs;
-      if (typeof markRoomDirty === 'function') markRoomDirty('paidKeys', `${liveExp.id}|${debtorId}`);
       if (liveExp.paymentProofs && liveExp.paymentProofs[debtorId]) {
         liveExp.paymentProofs[debtorId].status = 'reverted';
         liveExp.paymentProofs[debtorId].updatedAt = revertTs;

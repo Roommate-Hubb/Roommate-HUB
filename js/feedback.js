@@ -218,12 +218,12 @@ function renderFeedbackAdminSection() {
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
               <span class="text-[11px] font-semibold text-slate-600">Người gửi: ${escapeHtml(f.author || 'Ẩn danh')}${f.senderPhone ? ` (${escapeHtml(f.senderPhone)})` : ''}</span>
               <div class="flex items-center gap-2">
-                <select data-fb-status="${f.id}" class="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border ${stCls}">
+                <select data-fb-status="${escapeHtml(f.id)}" class="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border ${stCls}">
                   <option value="Mới" ${f.status === 'Mới' ? 'selected' : ''}>Mới</option>
                   <option value="Đang xem" ${f.status === 'Đang xem' ? 'selected' : ''}>Đang xem</option>
                   <option value="Đã xử lý" ${f.status === 'Đã xử lý' ? 'selected' : ''}>Đã xử lý</option>
                 </select>
-                <button data-del-fb="${f.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
+                <button data-del-fb="${escapeHtml(f.id)}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>
               </div>
             </div>
           </div>
@@ -235,6 +235,7 @@ function renderFeedbackAdminSection() {
           const item = state.feedbacks.find(x => x.id === sel.dataset.fbStatus);
           if (item) {
             item.status = sel.value;
+            markRoomDirty('feedbackIds', item.id);
             saveState();
             renderFeedbackAdminSection();
           }
@@ -548,6 +549,7 @@ function initFeedbackEvents() {
           return;
         }
         state.feedbackAdmin.pinHash = hashFeedbackPin(pin);
+        stampRoomMeta('feedbackPin');
         if (currentUser && currentUser.phone && !state.feedbackAdmin.ownerPhone) {
           state.feedbackAdmin.ownerPhone = normalizePhone(currentUser.phone);
         }
@@ -566,6 +568,7 @@ function initFeedbackEvents() {
         // Tự nâng cấp hash PIN cũ lên SHA-256
         if (state.feedbackAdmin.pinHash && !state.feedbackAdmin.pinHash.startsWith('s256_')) {
           state.feedbackAdmin.pinHash = hashFeedbackPin(pin);
+          stampRoomMeta('feedbackPin');
           saveState();
         }
         fbAdminUnlocked = true;
@@ -589,6 +592,7 @@ function initFeedbackEvents() {
       if (!getActiveAppsScriptUrl()) state.feedbackAdmin.webhookUrl = document.getElementById('fbAdminWebhookInput').value.trim();
       if (newPin) {
         state.feedbackAdmin.pinHash = hashFeedbackPin(newPin);
+        stampRoomMeta('feedbackPin');
         document.getElementById('fbAdminNewPinInput').value = '';
       }
       saveState();

@@ -113,7 +113,7 @@ function renderDashboard() {
                 <p class="text-xs text-white/90">${escapeHtml(it.taskName)}</p>
               </div>
             </div>
-            <button type="button" data-dash-toggle-chore="${it.id}" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition ${it.done ? 'bg-emerald-400/30 text-emerald-50 border border-emerald-300/40' : 'bg-white/20 text-white hover:bg-white/30'}">${it.done ? '✓ Xong' : 'Đánh dấu xong'}</button>
+            <button type="button" data-dash-toggle-chore="${escapeHtml(it.id)}" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition ${it.done ? 'bg-emerald-400/30 text-emerald-50 border border-emerald-300/40' : 'bg-white/20 text-white hover:bg-white/30'}">${it.done ? '✓ Xong' : 'Đánh dấu xong'}</button>
           </div>`;
         }).join('')}
       </div>`}
@@ -240,7 +240,7 @@ function renderDashboard() {
               <p class="text-[11px] text-slate-500 num-tabular">${fmtVND(row.share)} • ${escapeHtml(getMember(e.payerId).name)} thu${st === 'pending' ? ' • ⏳ Chờ duyệt CK' : ''}</p>
             </div>
           </div>
-          <button data-dash-pay="${e.id}|${escapeHtml(row.pid)}" class="shrink-0 min-h-[36px] sm:min-h-0 text-[11px] font-semibold px-3 py-1.5 rounded-lg ${st === 'pending' ? 'bg-amber-500 hover:bg-amber-600' : 'bg-brand-600 hover:bg-brand-700'} text-white inline-flex items-center gap-1 transition shadow-sm">
+          <button data-dash-pay="${escapeHtml(e.id)}|${escapeHtml(row.pid)}" class="shrink-0 min-h-[36px] sm:min-h-0 text-[11px] font-semibold px-3 py-1.5 rounded-lg ${st === 'pending' ? 'bg-amber-500 hover:bg-amber-600' : 'bg-brand-600 hover:bg-brand-700'} text-white inline-flex items-center gap-1 transition shadow-sm">
             <i data-lucide="${st === 'pending' ? 'file-check-2' : 'qr-code'}" class="w-3 h-3"></i> ${st === 'pending' ? 'Xem CK' : 'Trả QR'}
           </button>
         </div>

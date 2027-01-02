@@ -23,9 +23,10 @@ function migrateLegacyTripPayments(trip) {
 
 function computeTripSettlements(trip) {
   migrateLegacyTripPayments(trip);
-  const balances = {};
-  const paidTotals = {};
-  const oweTotals = {};
+  // Object.create(null): tên người như "constructor" không đụng thuộc tính có sẵn của JavaScript
+  const balances = Object.create(null);
+  const paidTotals = Object.create(null);
+  const oweTotals = Object.create(null);
   trip.people.forEach(p => {
     balances[p] = 0;
     paidTotals[p] = 0;
@@ -50,15 +51,18 @@ function computeTripSettlements(trip) {
 
   // Trừ các giao dịch đã thanh toán thực tế (trip.payments) TRƯỚC khi tối ưu công nợ còn lại
   // -> Thêm/xóa khoản chi mới KHÔNG làm mất lịch sử đã trả trước đó!
-  const remainingBalances = { ...balances };
+  const remainingBalances = Object.assign(Object.create(null), balances);
   (trip.payments || []).forEach(pmt => {
+    if (!pmt) return;
     if (remainingBalances[pmt.from] === undefined) remainingBalances[pmt.from] = 0;
     if (remainingBalances[pmt.to] === undefined) remainingBalances[pmt.to] = 0;
     remainingBalances[pmt.from] += Number(pmt.amount || 0);
     remainingBalances[pmt.to] -= Number(pmt.amount || 0);
   });
+  // Mỗi lần trả được làm tròn tới 1đ nên phần lẻ dồn lại tối đa bằng số lần trả. Dưới mức đó không phải là nợ.
+  const tolerance = 1 + (trip.payments || []).length;
   Object.keys(remainingBalances).forEach(p => {
-    if (Math.abs(remainingBalances[p]) < 1) remainingBalances[p] = 0;
+    if (Math.abs(remainingBalances[p]) < tolerance) remainingBalances[p] = 0;
   });
 
   const debtors = [];
@@ -75,7 +79,7 @@ function computeTripSettlements(trip) {
   let j = 0;
   while (i < debtors.length && j < creditors.length) {
     const pay = Math.min(debtors[i].amount, creditors[j].amount);
-    if (pay >= 1) {
+    if (pay >= tolerance) {
       const rounded = Math.round(pay);
       transfers.push({
         id: `${debtors[i].person}->${creditors[j].person}:${rounded}`,
@@ -86,11 +90,22 @@ function computeTripSettlements(trip) {
     }
     debtors[i].amount -= pay;
     creditors[j].amount -= pay;
-    if (debtors[i].amount < 1) i++;
-    if (creditors[j].amount < 1) j++;
+    if (debtors[i].amount < tolerance) i++;
+    if (creditors[j].amount < tolerance) j++;
   }
 
+  if (!transfers.length) Object.keys(remainingBalances).forEach(p => { remainingBalances[p] = 0; });
+
   return { grandTotal, paidTotals, oweTotals, balances, remainingBalances, transfers, payments: trip.payments || [] };
+}
+
+// Vừa ghi hoặc hoàn tác xong thì danh sách dồn lên ngay, nên cú bấm thứ hai của một lần bấm đúp sẽ trúng nút của người kế tiếp. Bỏ qua cú bấm đó.
+let tripPaymentClickAt = -1000;
+function isTripDoubleClick() {
+  const now = performance.now();
+  if (now - tripPaymentClickAt < 600) return true;
+  tripPaymentClickAt = now;
+  return false;
 }
 
 // Mã thành viên của người đang đăng nhập, dùng để ghi "người tạo"
@@ -118,7 +133,7 @@ function renderTrips() {
 
   tabsEl.innerHTML = state.trips.map(t => {
     const active = t.id === state.activeTripId;
-    return `<button data-select-trip="${t.id}" class="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold border transition ${
+    return `<button data-select-trip="${escapeHtml(t.id)}" class="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold border transition ${
       active ? 'bg-slate-900 text-white border-slate-900 shadow-sm' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
     }">${escapeHtml(t.name)} (${t.people.length})</button>`;
   }).join('');
@@ -170,7 +185,7 @@ function renderTrips() {
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
                   <span class="text-xs font-extrabold text-slate-900">${fmtVND(e.amount)}</span>
-                  ${canDeleteTrip || canCurrentUserDeleteTripItem(e) ? `<button data-del-trip-exp="${e.id}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
+                  ${canDeleteTrip || canCurrentUserDeleteTripItem(e) ? `<button data-del-trip-exp="${escapeHtml(e.id)}" class="rmh-touch-danger text-xs text-rose-500 hover:bg-rose-50 px-2.5 py-1.5 rounded-lg font-medium transition">Xóa</button>` : ''}
                 </div>
               </div>
             `).join('') : `<p class="p-6 text-center text-xs text-slate-500">Chưa có khoản chi nào trong chuyến đi này.</p>`}
@@ -211,7 +226,7 @@ function renderTrips() {
                   <p class="text-[11px] font-bold text-brand-700 line-through">${fmtVND(pmt.amount)}</p>
                   ${recorder.id ? `<p class="text-[11px] text-slate-500 truncate">Người ghi: ${escapeHtml(recorder.name)}</p>` : ''}
                 </div>
-                ${canDeleteTrip || canCurrentUserDeleteTripItem(pmt) ? `<button data-undo-payment="${pmt.id}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-600 text-[11px] font-semibold shrink-0 transition">Hoàn tác</button>` : ''}
+                ${canDeleteTrip || canCurrentUserDeleteTripItem(pmt) ? `<button data-undo-payment="${escapeHtml(pmt.id)}" class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-rose-50 hover:text-rose-600 text-[11px] font-semibold shrink-0 transition">Hoàn tác</button>` : ''}
               </div>
             `;
             }).join('')}
@@ -283,7 +298,7 @@ function renderTrips() {
   container.querySelectorAll('[data-record-payment]').forEach(btn => {
     btn.onclick = () => {
       const tr = calc.transfers[Number(btn.dataset.recordPayment)];
-      if (!tr) return;
+      if (!tr || isTripDoubleClick()) return;
       if (!Array.isArray(trip.payments)) trip.payments = [];
       const todayIso = isoDate(0);
       // Số thứ tự của lần trả giống hệt (cùng người, cùng số tiền, cùng ngày).
@@ -310,6 +325,7 @@ function renderTrips() {
 
   container.querySelectorAll('[data-undo-payment]').forEach(btn => {
     btn.onclick = () => {
+      if (isTripDoubleClick()) return;
       const pid = btn.dataset.undoPayment;
       const pmt = (trip.payments || []).find(p => p.id === pid);
       if (!canCurrentUserDeleteTripItem(trip) && !canCurrentUserDeleteTripItem(pmt)) {

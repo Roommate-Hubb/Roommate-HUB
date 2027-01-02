@@ -26,6 +26,7 @@ function renderHeaderMeta() {
     mobBadge.textContent = pendingCount > 0 ? `${state.members.length} (+${pendingCount})` : String(state.members.length);
   }
   if (typeof updateAdminNavVisibility === 'function') updateAdminNavVisibility();
+  updateRoomChatBadge();
 }
 
 function setTab(tab) {
@@ -33,7 +34,7 @@ function setTab(tab) {
     tab = 'dashboard';
   }
   state.activeTab = tab;
-  saveState({ skipCloud: true });
+  rememberActiveTab(tab);
 
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   const activePanel = document.getElementById(`tab-${tab}`);
@@ -70,6 +71,7 @@ function setTab(tab) {
   });
 
   renderTabByName(tab);
+  updateRoomChatBadge(); // rời tab chat khi còn tin chưa xem
   if (typeof updateAdminNavVisibility === 'function') updateAdminNavVisibility();
   if (typeof updateNavSlidingPill === 'function') requestAnimationFrame(updateNavSlidingPill);
   if (window.lucide) lucide.createIcons();
@@ -88,7 +90,7 @@ function setTab(tab) {
 
 const dirtyTabs = new Set(['dashboard', 'fund', 'trips', 'chores', 'roomchat', 'ai', 'zalo', 'stats', 'feedback', 'admin']);
 
-function renderTabByName(tab) {
+function renderTabByName(tab, keepPlace = false) {
   const t = tab || (state && state.activeTab) || 'dashboard';
   dirtyTabs.delete(t);
   switch (t) {
@@ -96,7 +98,7 @@ function renderTabByName(tab) {
     case 'fund': renderFund(); break;
     case 'trips': renderTrips(); break;
     case 'chores': renderChores(); break;
-    case 'roomchat': if (typeof renderRoomChat === 'function') renderRoomChat(); break;
+    case 'roomchat': if (typeof renderRoomChat === 'function') renderRoomChat(keepPlace); break;
     case 'ai': if (typeof renderAI === 'function') renderAI(); break;
     case 'zalo': renderZaloSection(); break;
     case 'stats': renderStatsHistory(); setTimeout(renderCharts, 50); break;
@@ -111,7 +113,8 @@ function renderAll() {
   renderHeaderMeta();
   // Đánh dấu các tab ẩn cần vẽ lại khi mở tới, chỉ vẽ ngay tab đang hiển thị giúp máy yếu mượt hơn
   ['dashboard', 'fund', 'trips', 'chores', 'roomchat', 'ai', 'zalo', 'stats', 'feedback', 'admin'].forEach(t => dirtyTabs.add(t));
-  renderTabByName((state && state.activeTab) || 'dashboard');
+  renderTabByName((state && state.activeTab) || 'dashboard', true);
+  refreshOpenModals();
   if (window.lucide) lucide.createIcons();
 }
 
@@ -124,12 +127,49 @@ function initNavigationEvents() {
   });
 }
 
+function enterRoomOnBoot() {
+  hideAuthScreen();
+  restoreActiveTab();
+  try {
+    renderAll();
+    setTab(state.activeTab || 'dashboard');
+  } catch (e) {
+    // Một dữ liệu lạ làm hỏng màn hình thì vẫn phải đồng bộ tiếp, để nhận được bản đã sửa
+    console.error(e);
+    showToast('Có dữ liệu lạ nên một phần màn hình chưa hiện được. Web vẫn đang đồng bộ, bạn thử tải lại trang sau ít phút.', 'error');
+  }
+  if (typeof pullRoomFromCloudIfNewer === 'function') pullRoomFromCloudIfNewer(true);
+  if (typeof startCloudRoomAutoPull === 'function') startCloudRoomAutoPull();
+}
+
+// Máy này không còn bản lưu của phòng: tải từ máy chủ trước rồi mới mở
+async function loadRoomFromCloudOnBoot() {
+  const me = currentUser;
+  showAuthScreen('login');
+  showToast('Đang tải dữ liệu phòng của bạn...', 'dark');
+  const res = await fetchRoomFromCloud(me.roomCode, 0, { returnMeta: true });
+  if (currentUser !== me) return; // đã tự đăng nhập trong lúc chờ
+  if (res && res.ok && res.room) {
+    applyCloudRoomToLocal(res.room, { preserveUiState: false });
+    enterRoomOnBoot();
+  } else if (res && (res.code === 'not_member' || res.code === 'room_not_found')) {
+    enterRoomOnBoot();
+    if (!Number(state.version || 0)) pushRoomNow();
+  } else {
+    currentUser = null; // giữ phiên đã lưu, tải lại trang là thử lại
+    showToast(res && res.code === 'auth_required'
+      ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.'
+      : 'Chưa tải được dữ liệu phòng. Hãy kiểm tra mạng rồi tải lại trang hoặc đăng nhập lại.', 'error');
+  }
+}
+
 function bootApp() {
   if (typeof mountAllModals === 'function') mountAllModals();
   cleanupLegacyDemoStorage();
   accounts = loadAccounts();
   currentUser = loadSession();
-  state = (currentUser && typeof loadStateForUser === 'function')
+  const needsCloudRoom = !!currentUser && isRoomOnlyOnServer(currentUser);
+  state = needsCloudRoom ? createDefaultState(null) : (currentUser && typeof loadStateForUser === 'function')
     ? loadStateForUser(currentUser)
     : loadState();
 
@@ -151,12 +191,10 @@ function bootApp() {
 
   if (!currentUser) {
     showAuthScreen(readRegOtpMemo() ? 'register' : 'login'); // đang chờ nhập mã Gmail thì mở lại đúng màn hình đăng ký
+  } else if (needsCloudRoom) {
+    loadRoomFromCloudOnBoot();
   } else {
-    hideAuthScreen();
-    renderAll();
-    setTab(state.activeTab || 'dashboard');
-    if (typeof pullRoomFromCloudIfNewer === 'function') pullRoomFromCloudIfNewer(true);
-    if (typeof startCloudRoomAutoPull === 'function') startCloudRoomAutoPull();
+    enterRoomOnBoot();
   }
 
   if (typeof resetAIChatBox === 'function') resetAIChatBox();

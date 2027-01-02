@@ -147,7 +147,8 @@ function normalizeRoomState(parsed, ownerUser = null) {
     tr.payments = dropUnsafeIds(tr.payments);
   });
   // Mã người tham gia khoản chi và số phần chia cũng được chèn vào trang: chỉ giữ mã sạch và giá trị là số
-  const isSafeKey = v => !/[<>"'&]/.test(String(v ?? ''));
+  // Tên trùng thuộc tính có sẵn của JavaScript ("constructor", "__proto__"...) làm các phép cộng tiền bị lỗi nên cũng bỏ
+  const isSafeKey = v => !/[<>"'&]/.test(String(v ?? '')) && !(String(v ?? '') in {});
   const numbersOnly = obj => Object.fromEntries(Object.entries(obj).filter(
     ([k, v]) => isSafeKey(k) && (typeof v === 'number' || typeof v === 'string') && Number.isFinite(Number(v))
   ));
@@ -169,13 +170,14 @@ function normalizeRoomState(parsed, ownerUser = null) {
   }
   parsed.roomCode = String(parsed.roomCode).toUpperCase();
   if (!Number.isFinite(Number(parsed.version))) parsed.version = 0;
-  if (!parsed.paymentDueDay) parsed.paymentDueDay = 5;
+  parsed.paymentDueDay = Math.max(1, Math.min(28, Math.round(Number(parsed.paymentDueDay) || 5)));
   parsed.webhookUrl = (typeof APPS_SCRIPT_URL !== 'undefined' ? APPS_SCRIPT_URL.trim() : '');
   if (!Array.isArray(parsed.quickNotes)) parsed.quickNotes = [];
   if (!Array.isArray(parsed.trips)) parsed.trips = [];
   if (!parsed.fundSubTab) parsed.fundSubTab = 'expenses';
   if (!parsed.activeTripId && parsed.trips.length) parsed.activeTripId = parsed.trips[0].id;
   if (!Array.isArray(parsed.roomChatMessages)) parsed.roomChatMessages = null;
+  else parsed.roomChatMessages = parsed.roomChatMessages.filter(m => m && typeof m === 'object');
   if (!Array.isArray(parsed.feedbacks)) parsed.feedbacks = [];
   if (!parsed.feedbackAdmin || typeof parsed.feedbackAdmin !== 'object') {
     parsed.feedbackAdmin = { ownerPhone: '', ownerEmail: '', webhookUrl: '', pinHash: '' };
@@ -241,7 +243,8 @@ function normalizeRoomState(parsed, ownerUser = null) {
       ...tr,
       id: tr.id || generateUid('tr'),
       name: String(tr.name || 'Chuyến đi'),
-      people: Array.isArray(tr.people) ? tr.people : [],
+      people: Array.isArray(tr.people) ? tr.people.filter(p => typeof p === 'string' && p) : [],
+      payments: Array.isArray(tr.payments) ? tr.payments.filter(x => x && typeof x === 'object') : tr.payments,
       expenses: Array.isArray(tr.expenses) ? tr.expenses.filter(x => x && typeof x === 'object').map(x => ({
         ...x,
         amount: Math.min(MAX_AMOUNT_VND, Math.max(0, Math.round(Number(x.amount) || 0))),
@@ -386,8 +389,27 @@ function loadState() {
   return loadStateForUser(currentUser);
 }
 
+// Tài khoản đã có phòng nhưng máy này không còn bản lưu (bộ nhớ đầy hoặc bị xóa): phải tải từ máy chủ, không được tạo phòng trống
+function isRoomOnlyOnServer(user) {
+  const code = String((user && user.roomCode) || '').toUpperCase();
+  return !!code && !loadRoomsMap()[code] && typeof getActiveAppsScriptUrl === 'function' && !!getActiveAppsScriptUrl();
+}
+
+// Tab đang xem là của riêng máy này, lưu khóa riêng để khỏi ghi lại cả phòng mỗi lần chuyển tab
+const ACTIVE_TAB_KEY = 'rmh_active_tab_v1';
+function rememberActiveTab(tab) {
+  if (!state || !currentUser) return;
+  try { localStorage.setItem(ACTIVE_TAB_KEY, `${state.roomCode}|${tab}`); } catch {}
+}
+function restoreActiveTab() {
+  try {
+    const [code, tab] = String(localStorage.getItem(ACTIVE_TAB_KEY) || '').split('|');
+    if (state && tab && code === state.roomCode) state.activeTab = tab;
+  } catch {}
+}
+
 let cloudSyncTimer = null;
-// Cờ "phòng này còn thay đổi chưa gửi" lưu RIÊNG THEO PHÒNG: <khóa gốc>::<MÃ PHÒNG>
+// Cờ "còn thay đổi chưa gửi" lưu RIÊNG THEO NGƯỜI + PHÒNG: <khóa gốc>::<mã người>|<MÃ PHÒNG> (bản v60 trở về trước chỉ theo phòng)
 const PENDING_SYNC_KEY = 'rmh_pending_cloud_sync_v1';
 function getActiveRoomCodeForSync() {
   if (typeof state !== 'undefined' && state && state.roomCode) return String(state.roomCode).toUpperCase();
@@ -395,22 +417,22 @@ function getActiveRoomCodeForSync() {
   return '';
 }
 const pendingWhenFull = new Set(); // bộ nhớ máy đầy đến mức không ghi nổi cờ thì nhớ tạm ở đây tới khi đóng trang
-function markCloudSyncPending(flag, roomCode = getActiveRoomCodeForSync()) {
-  if (!roomCode) return;
-  pendingWhenFull.delete(roomCode);
+function markCloudSyncPending(flag, scope = getPendingScopeKey()) {
+  if (!scope) return;
+  pendingWhenFull.delete(scope);
   try {
-    const key = `${PENDING_SYNC_KEY}::${roomCode}`;
+    const key = `${PENDING_SYNC_KEY}::${scope}`;
     if (flag) localStorage.setItem(key, '1');
     else localStorage.removeItem(key);
   } catch {
-    if (flag) pendingWhenFull.add(roomCode);
+    if (flag) pendingWhenFull.add(scope);
   }
 }
-function isCloudSyncFlagged(roomCode = getActiveRoomCodeForSync()) {
-  if (!roomCode) return false;
-  if (pendingWhenFull.has(roomCode)) return true;
+function isCloudSyncFlagged(scope = getPendingScopeKey()) {
+  if (!scope) return false;
+  if (pendingWhenFull.has(scope)) return true;
   try {
-    return localStorage.getItem(`${PENDING_SYNC_KEY}::${roomCode}`) === '1';
+    return localStorage.getItem(`${PENDING_SYNC_KEY}::${scope}`) === '1';
   } catch {
     return false;
   }
@@ -449,8 +471,17 @@ function emptyPendingDirty() {
     taskIds: [],
     scheduleKeys: [],
     paidKeys: [],
+    feedbackIds: [],
+    paidSeen: {}, // "<khoản chi>|<người>" -> các mốc paidUpdatedAt máy này đã thấy hoặc tự ghi, để máy chủ biết bấm lúc còn bản cũ
     scheduleGen: false
   };
+}
+function copyPaidSeen(map) {
+  const next = {};
+  Object.entries(map && typeof map === 'object' ? map : {}).forEach(([k, v]) => {
+    if (Array.isArray(v)) next[k] = v.map(Number).filter(Number.isFinite);
+  });
+  return next;
 }
 function loadPendingDirty(scope) {
   const base = emptyPendingDirty();
@@ -460,6 +491,7 @@ function loadPendingDirty(scope) {
     if (parsed && typeof parsed === 'object') {
       Object.keys(base).forEach(k => {
         if (k === 'scheduleGen') base.scheduleGen = !!parsed.scheduleGen;
+        else if (k === 'paidSeen') base.paidSeen = copyPaidSeen(parsed.paidSeen);
         else if (Array.isArray(parsed[k])) base[k] = parsed[k].map(String).filter(Boolean).slice(-120);
       });
     }
@@ -505,10 +537,56 @@ function persistPendingDeletedIds() {
 function persistPendingDirty() {
   writePendingDirty(pendingScope, pendingDirty);
 }
+// Những người (trên máy này) có khóa loại `base` ở một phòng
+function findScopesOfRoom(base, roomCode) {
+  return Object.keys(localStorage)
+    .filter(k => k.startsWith(`${base}::`) && k.endsWith(`|${roomCode}`))
+    .map(k => k.slice(base.length + 2));
+}
+/**
+ * Bản phòng trên máy dùng chung cho mọi tài khoản. Người trước đăng xuất khi còn thay đổi chưa gửi thì cất riêng bản của họ,
+ * để người đang mở không gửi hộ và cũng không ghi đè mất. Họ đăng nhập lại ở máy này thì lấy ra gửi tiếp.
+ */
+const UNSENT_ROOM_KEY = 'rmh_unsent_room_v1';
+function separateUnsentRoom(roomCode, { restoreMine = true } = {}) {
+  const scope = getPendingScopeKey();
+  const code = String(roomCode || '').toUpperCase();
+  if (!scope || !code) return;
+  const mine = `${scope.slice(0, scope.lastIndexOf('|'))}|${code}`;
+  migrateLegacyPendingKeys(mine);
+  try {
+    const rooms = loadRoomsMap();
+    const other = isCloudSyncFlagged(mine) ? '' : findScopesOfRoom(PENDING_SYNC_KEY, code)
+      .find(s => s !== mine && !localStorage.getItem(`${UNSENT_ROOM_KEY}::${s}`));
+    if (other && rooms[code]) {
+      const room = rooms[code];
+      delete rooms[code];
+      saveRoomsMap(rooms, { quiet: true });
+      try {
+        localStorage.setItem(`${UNSENT_ROOM_KEY}::${other}`, JSON.stringify(room));
+      } catch {
+        // Máy đầy, không cất riêng được: gửi chung như bản cũ còn hơn mất dữ liệu của người trước
+        rooms[code] = room;
+        saveRoomsMap(rooms, { quiet: true });
+        markCloudSyncPending(true, mine);
+        return;
+      }
+    }
+    const savedKey = `${UNSENT_ROOM_KEY}::${mine}`;
+    const saved = restoreMine ? JSON.parse(localStorage.getItem(savedKey) || 'null') : null;
+    if (saved) {
+      if (isCloudSyncFlagged(mine)) {
+        rooms[code] = saved;
+        if (!saveRoomsMap(rooms, { quiet: true })) return;
+      }
+      localStorage.removeItem(savedKey);
+    }
+  } catch {}
+}
 // Chuyển một lần các khóa dùng chung của bản cũ sang khóa riêng
 function migrateLegacyPendingKeys(scope) {
   try {
-    const rooms = [];
+    const targets = [];
     [PENDING_DIRTY_KEY, PENDING_DELETED_KEY].forEach(base => {
       const raw = localStorage.getItem(base);
       if (!raw) return;
@@ -520,14 +598,22 @@ function migrateLegacyPendingKeys(scope) {
       const key = `${base}::${target}`;
       if (value && !localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(value));
       localStorage.removeItem(base);
-      rooms.push(String(target).split('|').pop());
+      targets.push(String(target));
     });
     if (localStorage.getItem(PENDING_SYNC_KEY) === '1') {
-      if (!rooms.length && scope) rooms.push(scope.split('|').pop());
-      if (rooms.length) {
-        rooms.forEach(rc => markCloudSyncPending(true, rc));
+      if (!targets.length && scope) targets.push(scope);
+      if (targets.length) {
+        targets.forEach(t => markCloudSyncPending(true, t));
         localStorage.removeItem(PENDING_SYNC_KEY);
       }
+    }
+    // Bản v60 trở về trước ghi cờ theo phòng: trả cờ về đúng người còn hàng chờ ở phòng đó, không có ai thì là của người đang mở
+    const roomCode = scope ? scope.split('|').pop() : '';
+    const roomKey = `${PENDING_SYNC_KEY}::${roomCode}`;
+    if (roomCode && localStorage.getItem(roomKey) === '1') {
+      const owners = [PENDING_DIRTY_KEY, PENDING_DELETED_KEY].flatMap(base => findScopesOfRoom(base, roomCode));
+      (owners.length ? owners : [scope]).forEach(t => markCloudSyncPending(true, t));
+      localStorage.removeItem(roomKey);
     }
   } catch {}
 }
@@ -579,15 +665,19 @@ function clonePendingDirty() {
     taskIds: pendingDirty.taskIds.slice(),
     scheduleKeys: pendingDirty.scheduleKeys.slice(),
     paidKeys: pendingDirty.paidKeys.slice(),
+    feedbackIds: pendingDirty.feedbackIds.slice(),
+    paidSeen: copyPaidSeen(pendingDirty.paidSeen),
     scheduleGen: !!pendingDirty.scheduleGen
   };
 }
 function subtractPendingDirty(dirty, snapshot) {
   const next = Object.assign(emptyPendingDirty(), dirty);
-  ['fields', 'memberNames', 'memberQrs', 'memberBusy', 'taskIds', 'scheduleKeys', 'paidKeys'].forEach(k => {
+  ['fields', 'memberNames', 'memberQrs', 'memberBusy', 'taskIds', 'scheduleKeys', 'paidKeys', 'feedbackIds'].forEach(k => {
     const sent = Array.isArray(snapshot[k]) ? snapshot[k] : [];
     next[k] = next[k].filter(x => !sent.includes(x));
   });
+  next.paidSeen = copyPaidSeen(next.paidSeen);
+  Object.keys(next.paidSeen).forEach(k => { if (!next.paidKeys.includes(k)) delete next.paidSeen[k]; });
   if (snapshot.scheduleGen) next.scheduleGen = false;
   return next;
 }
@@ -595,6 +685,26 @@ function clearPendingDirty(snapshot) {
   ensurePendingScope();
   pendingDirty = snapshot ? subtractPendingDirty(pendingDirty, snapshot) : emptyPendingDirty();
   persistPendingDirty();
+}
+/**
+ * Ghi mốc thời gian cho một thay đổi đóng tiền và trả về mốc đó. Gọi TRƯỚC khi sửa hay xóa biên lai.
+ * Mốc mới luôn lớn hơn mốc cũ nên điện thoại chậm giờ vẫn hủy được thông báo chuyển khoản.
+ */
+function stampPaidChange(exp, pid) {
+  if (!exp.paidUpdatedAt || typeof exp.paidUpdatedAt !== 'object') exp.paidUpdatedAt = {};
+  const proof = exp.paymentProofs && exp.paymentProofs[pid];
+  const seen = Number(exp.paidUpdatedAt[pid] || (proof && proof.updatedAt) || 0);
+  const ts = Math.max(Date.now(), seen + 1);
+  exp.paidUpdatedAt[pid] = ts;
+  ensurePendingScope();
+  const key = `${exp.id}|${pid}`;
+  const list = pendingDirty.paidSeen[key];
+  if (list) list.push(ts);
+  // Cặp này còn chờ gửi từ bản web cũ (không có mốc): để máy chủ xử lý theo cách cũ
+  else if (!pendingDirty.paidKeys.includes(key)) pendingDirty.paidSeen[key] = [seen, ts];
+  markRoomDirty('paidKeys', key);
+  persistPendingDirty();
+  return ts;
 }
 function stampRoomMeta(field) {
   if (!state || !field) return;
@@ -623,6 +733,9 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   const code = String(cloudRoom.roomCode || (state && state.roomCode) || '').toUpperCase();
   if (!code) return false;
 
+  // Vừa chuyển sang phòng mà người khác trên máy này còn thay đổi chưa gửi: cất riêng bản của họ trước khi ghi đè
+  if (currentUser && (!state || String(state.roomCode || '').toUpperCase() !== code)) separateUnsentRoom(code, { restoreMine: false });
+  const before = state;
   const prevBg = state && state.theme ? state.theme.customBgImage : '';
   const prevTab = state ? state.activeTab : 'dashboard';
   const prevFundSub = state ? state.fundSubTab : 'expenses';
@@ -652,11 +765,12 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   // Ảnh QR tải lên lúc máy chủ Google Sheets chưa biết giữ ảnh (bản v56 trở về trước) chỉ còn trên máy của chính chủ: gửi lại để cả phòng thấy
   let resendQrOf = '';
   normalized.members = (normalized.members || []).map(m => {
-    if (m.qrImage || !prevQrByMember[m.id]) return m;
+    if (m.qrImage || m.qrClearedAt || !prevQrByMember[m.id]) return m; // qrClearedAt: chính chủ đã xóa ảnh
     if (isMemberCurrentUser(m) && !qrResentRooms.has(code)) resendQrOf = m.id;
     return { ...m, qrImage: prevQrByMember[m.id] };
   });
 
+  lastRoomChangeAt = Date.now();
   isApplyingCloudSync = true;
   try {
     state = normalized;
@@ -666,6 +780,7 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   } finally {
     isApplyingCloudSync = false;
   }
+  trackIncomingRoomChat(before);
   if (resendQrOf) {
     qrResentRooms.add(code);
     markRoomDirty('memberQrs', resendQrOf);
@@ -674,7 +789,85 @@ function applyCloudRoomToLocal(cloudRoom, opts = {}) {
   return true;
 }
 
-async function flushCloudRoomSync(opts = {}) {
+// Phiên đăng nhập hết hạn: báo cả cho người chỉ mở xem, vì dữ liệu của họ không còn cập nhật. Nhắc lại tối đa 5 phút một lần.
+let sessionExpiredNoticeAt = 0;
+function notifySessionExpired(sentToken) {
+  // Thông tin tài khoản vừa đổi nên máy này đã có phiên mới: câu trả lời cho phiên cũ không còn ý nghĩa
+  if (sentToken && currentUser && currentUser.sessionToken !== sentToken) return;
+  if (typeof showToast !== 'function' || Math.abs(Date.now() - sessionExpiredNoticeAt) < 5 * 60 * 1000) return;
+  sessionExpiredNoticeAt = Date.now();
+  showToast('Phiên đăng nhập đã hết hiệu lực (có thể do mật khẩu, số điện thoại hoặc Gmail vừa được đổi) nên dữ liệu phòng không còn được cập nhật. Vui lòng đăng xuất rồi đăng nhập lại.', 'error');
+}
+
+// Máy chủ báo không còn là thành viên của phòng đang mở. Tài khoản đang ở phòng khác thì mở phòng đó, không tạo thêm phòng trống.
+async function leaveRemovedRoom(res) {
+  const scopeAtStart = getPendingScopeKey();
+  const homeCode = String(res.myRoomCode || '').toUpperCase();
+  let homeRoom = null;
+  if (homeCode && homeCode !== getActiveRoomCodeForSync()) {
+    const home = await fetchRoomFromCloud(homeCode, 0, { returnMeta: true });
+    if (getPendingScopeKey() !== scopeAtStart) return;
+    if (home.offline || home.badReply) return; // mất mạng giữa chừng: lượt tải kế tiếp sẽ hỏi lại
+    if (home.ok && home.room) homeRoom = home.room;
+  }
+  handleRemovedFromRoom(res.error, homeRoom);
+}
+
+// Gửi phòng lên máy chủ ngay, không đợi 1,2 giây
+function pushRoomNow() {
+  if (!saveState()) return;
+  if (cloudSyncTimer) { clearTimeout(cloudSyncTimer); cloudSyncTimer = null; }
+  flushCloudRoomSync();
+}
+
+// Phòng trống để đặt lại: giữ mã phòng, chủ phòng (cùng mã thành viên và ảnh QR) và giao diện của máy này
+function buildEmptyRoom() {
+  const fresh = createDefaultState(currentUser, state.roomCode);
+  const me = state.members.find(isMemberCurrentUser);
+  if (me) {
+    const freshId = fresh.members[0].id;
+    fresh.members[0].id = me.id;
+    fresh.members[0].qrImage = me.qrImage || '';
+    fresh.ownerMemberId = me.id;
+    fresh.schedule.forEach(s => { if (s.memberId === freshId) s.memberId = me.id; });
+  }
+  fresh.theme = state.theme;
+  fresh.version = Number(state.version || 0);
+  return fresh;
+}
+
+// Đặt lại phòng trên máy chủ trước, máy chủ nhận xong mới xóa dữ liệu trên máy này
+async function resetRoomOnCloud() {
+  const scopeAtStart = getPendingScopeKey();
+  if (!(await flushPendingBeforeLeave(15000))) {
+    scheduleCloudRoomSync();
+    return { ok: false, unsent: true };
+  }
+  if (getPendingScopeKey() !== scopeAtStart) return { ok: false, left: true };
+  if (!isCurrentUserRoomOwner()) return { ok: false, code: 'not_owner', error: 'Bạn không còn là Chủ phòng nên không đặt lại được phòng.' };
+  if (cloudSyncInFlight) return { ok: false, unsent: true };
+  const fresh = buildEmptyRoom();
+  cloudSyncInFlight = true;
+  try {
+    const res = await saveRoomToCloud(fresh, { forceReplace: true });
+    if (getPendingScopeKey() !== scopeAtStart) return { ok: false, left: true };
+    if (!res.ok) return res;
+    discardPendingForCurrentScope();
+    cloudSyncPendingAgain = false;
+    fresh.version = Number(res.version || fresh.version);
+    state = fresh;
+    saveState({ skipCloud: true });
+    return res;
+  } finally {
+    cloudSyncInFlight = false;
+    if (cloudSyncPendingAgain) {
+      cloudSyncPendingAgain = false;
+      scheduleCloudRoomSync();
+    }
+  }
+}
+
+async function flushCloudRoomSync() {
   if (!currentUser || !state || !state.roomCode || isApplyingCloudSync) return;
   if (typeof saveRoomToCloud !== 'function') return;
   if (cloudSyncInFlight) {
@@ -690,11 +883,11 @@ async function flushCloudRoomSync(opts = {}) {
   const isSameScope = () => getPendingScopeKey() === scopeAtStart;
   const deletedSnapshot = pendingDeletedIds.slice();
   const dirtySnapshot = clonePendingDirty();
+  const tokenAtStart = currentUser.sessionToken;
   try {
     const res = await saveRoomToCloud(state, {
       deletedIds: deletedSnapshot,
-      dirty: dirtySnapshot,
-      forceReplace: !!(opts && opts.forceReplace)
+      dirty: dirtySnapshot
     });
     const changedWhileSending = (roomStateSeq[roomAtStart] || 0) !== seqAtStart;
     if (!isSameScope()) {
@@ -703,10 +896,10 @@ async function flushCloudRoomSync(opts = {}) {
         writePendingDeletedIds(scopeAtStart, loadPendingDeletedIds(scopeAtStart).filter(id => !deletedSnapshot.includes(id)));
         if (!changedWhileSending) {
           writePendingDirty(scopeAtStart, subtractPendingDirty(loadPendingDirty(scopeAtStart), dirtySnapshot));
-          markCloudSyncPending(false, roomAtStart);
+          markCloudSyncPending(false, scopeAtStart);
         }
       } else if (res && res.code === 'not_member') {
-        markCloudSyncPending(false, roomAtStart);
+        markCloudSyncPending(false, scopeAtStart);
       }
       return;
     }
@@ -729,7 +922,9 @@ async function flushCloudRoomSync(opts = {}) {
         if ((res.merged || res.chatRelabeled) && res.room) {
           applyCloudRoomToLocal(res.room, { preserveUiState: true });
           if (typeof renderAll === 'function') renderAll();
-          if (res.merged && typeof showToast === 'function' && state && Array.isArray(state.members) && state.members.length > 1) {
+          if (res.wasReset) {
+            showToast('Phòng vừa được đặt lại từ máy khác. Thay đổi vừa ghi trên máy này không được lưu, nếu cần thì bạn ghi lại.', 'error');
+          } else if (res.merged && typeof showToast === 'function' && state && Array.isArray(state.members) && state.members.length > 1) {
             showToast('Đã tự động gộp thay đổi mới từ bạn cùng phòng!', 'dark');
           }
         } else if (res.version) {
@@ -738,24 +933,24 @@ async function flushCloudRoomSync(opts = {}) {
           rooms[state.roomCode] = state;
           saveRoomsMap(rooms, { quiet: true });
         }
+        if (res.paidConflict && typeof showToast === 'function') {
+          showToast('Khoản này vừa được người khác xử lý nên thao tác đóng tiền của bạn không được áp dụng. Bạn xem lại trạng thái mới nhất nhé.', 'error');
+        }
       }
     } else if (res && res.code === 'not_member') {
       markCloudSyncPending(false);
-      if (typeof handleRemovedFromRoom === 'function') handleRemovedFromRoom(res.error);
+      await leaveRemovedRoom(res);
     } else if (res && res.code === 'auth_required') {
       markCloudSyncPending(true);
-      if (!window.__rmhAuthPrompted && typeof showToast === 'function') {
-        window.__rmhAuthPrompted = true;
-        showToast('Phiên đăng nhập đã hết hiệu lực (có thể do mật khẩu vừa được đổi). Vui lòng đăng xuất rồi đăng nhập lại để tiếp tục đồng bộ.', 'error');
-      }
-    } else if (res && res.offline) {
+      notifySessionExpired(tokenAtStart);
+    } else if (res && (res.offline || res.badReply)) {
       markCloudSyncPending(true);
     } else if (res && res.error) {
       markCloudSyncPending(true);
       if (typeof showToast === 'function') showToast('Chưa lưu được lên máy chủ: ' + res.error, 'error');
     }
   } catch (e) {
-    markCloudSyncPending(true, roomAtStart);
+    markCloudSyncPending(true, scopeAtStart);
   } finally {
     cloudSyncInFlight = false;
     if (cloudSyncPendingAgain) {
@@ -874,12 +1069,14 @@ async function pullRoomFromCloudIfNewer(silent = true) {
   try {
     const seqAtStart = localStateSeq;
     const scopeAtStart = getPendingScopeKey();
-    const res = await fetchRoomFromCloud(state.roomCode, Number(state.version || 0), { returnMeta: true });
+    const tokenAtStart = currentUser.sessionToken;
+    const res = await fetchRoomFromCloud(state.roomCode, Number(state.version || 0), { returnMeta: true, wantMyRoom: true });
     if (getPendingScopeKey() !== scopeAtStart) return false;
     if (res && res.code === 'not_member') {
-      if (typeof handleRemovedFromRoom === 'function') handleRemovedFromRoom(res.error);
+      await leaveRemovedRoom(res);
       return true;
     }
+    if (res && res.code === 'auth_required') notifySessionExpired(tokenAtStart);
     if (!res || !res.ok || res.unchanged || !res.room) return false;
     // Nếu người dùng vừa thao tác cục bộ trong lúc đang tải về -> hủy áp dụng để không mất dữ liệu vừa ghi
     if (localStateSeq !== seqAtStart || hasPendingCloudSync()) return false;
@@ -896,10 +1093,66 @@ async function pullRoomFromCloudIfNewer(silent = true) {
   return false;
 }
 
+// Phòng 5 phút không có gì mới thì hỏi máy chủ mỗi 60 giây thay vì 20 giây, đỡ tốn hạn mức của Google
+const ROOM_QUIET_AFTER_MS = 5 * 60 * 1000;
+let lastRoomChangeAt = Date.now();
+let lastAutoPullAt = 0;
+function isAutoPullDue() {
+  const now = Date.now();
+  const isQuiet = now - lastRoomChangeAt > ROOM_QUIET_AFTER_MS && !hasPendingCloudSync() && !currentUser.pendingJoinRoomCode;
+  if (isQuiet && Math.abs(now - lastAutoPullAt) < 55000) return false;
+  lastAutoPullAt = now;
+  return true;
+}
+
+// Thẻ khác của cùng trình duyệt vừa lưu phòng: dùng bản đó, nếu không lần lưu kế tiếp của thẻ này sẽ xóa mất dữ liệu của thẻ kia
+function adoptRoomFromOtherTab() {
+  if (!currentUser || !state || !state.roomCode || isApplyingCloudSync || onlyOnServer) return false;
+  const code = String(state.roomCode).toUpperCase();
+  const saved = loadRoomsMap()[code];
+  if (!saved || !Array.isArray(saved.members) || !Array.isArray(saved.expenses)) return false;
+  // Máy đầy thì bản trong bộ nhớ có thể cũ hơn bản đang mở
+  if (Number(saved.version || 0) < Number(state.version || 0) && !isCloudSyncFlagged()) return false;
+  const withoutUi = room => JSON.stringify({ ...room, activeTab: '', fundSubTab: '', activeTripId: '', theme: null });
+  if (withoutUi(saved) === withoutUi(state)) return false;
+  const before = state;
+  const next = normalizeRoomState(saved, currentUser);
+  next.activeTab = before.activeTab;
+  next.fundSubTab = before.fundSubTab;
+  if (next.trips.some(t => t.id === before.activeTripId)) next.activeTripId = before.activeTripId;
+  next.theme = before.theme;
+  state = next;
+  lastRoomChangeAt = Date.now();
+  // Câu trả lời đang trên đường về là của bản cũ: coi như vừa có thay đổi để không ghi đè
+  localStateSeq += 1;
+  roomStateSeq[code] = localStateSeq;
+  reloadPendingSyncBuffersForScope();
+  if (typeof trackIncomingRoomChat === 'function') trackIncomingRoomChat(before);
+  if (typeof renderAll === 'function') renderAll();
+  return true;
+}
+// Thẻ khác của cùng trình duyệt vừa đổi thông tin tài khoản: nhận phiên và thông tin mới, không để thẻ này gửi lại cái cũ
+function adoptSessionFromOtherTab() {
+  const saved = loadSession();
+  if (!saved || !saved.sessionToken || saved.id !== currentUser.id) return;
+  ['name', 'phone', 'email', 'sessionToken'].forEach(k => { if (saved[k] !== undefined) currentUser[k] = saved[k]; });
+}
+if (typeof window !== 'undefined' && !window.__rmhStorageBound) {
+  window.__rmhStorageBound = true;
+  window.addEventListener('storage', e => {
+    if (!currentUser || !state || !e.key) return;
+    if (e.key === SESSION_KEY) adoptSessionFromOtherTab();
+    else if (e.key === ROOMS_STORAGE_KEY) adoptRoomFromOtherTab();
+    else if (pendingScope && (e.key === `${PENDING_DIRTY_KEY}::${pendingScope}` || e.key === `${PENDING_DELETED_KEY}::${pendingScope}`)) {
+      reloadPendingSyncBuffersForScope();
+    }
+  });
+}
+
 function startCloudRoomAutoPull() {
   if (cloudPullTimer) clearInterval(cloudPullTimer);
   cloudPullTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && currentUser && state && state.roomCode) {
+    if (document.visibilityState === 'visible' && currentUser && state && state.roomCode && isAutoPullDue()) {
       pullRoomFromCloudIfNewer(true);
     }
   }, 20000);
@@ -907,6 +1160,8 @@ function startCloudRoomAutoPull() {
     window.__rmVisibilitySyncBound = true;
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && currentUser && state && state.roomCode) {
+        lastRoomChangeAt = Date.now(); // vừa quay lại xem: hỏi nhanh như thường
+        adoptRoomFromOtherTab();
         pullRoomFromCloudIfNewer(true);
       }
     });
@@ -945,6 +1200,7 @@ function saveState(opts = {}) {
   if (ok && willSync) {
     localStateSeq += 1;
     roomStateSeq[code] = localStateSeq;
+    lastRoomChangeAt = Date.now();
     markCloudSyncPending(true);
     scheduleCloudRoomSync();
   }
@@ -956,7 +1212,8 @@ function ensureCurrentUserInRoom() {
   if (!state.feedbackAdmin || typeof state.feedbackAdmin !== 'object') {
     state.feedbackAdmin = { ownerPhone: '', ownerEmail: '', webhookUrl: '', pinHash: '' };
   }
-  if (!state.feedbackAdmin.ownerPhone && currentUser.phone) {
+  // Máy chủ giấu mục này với thành viên thường, nên chỉ Chủ phòng mới được điền khi thấy trống
+  if (!state.feedbackAdmin.ownerPhone && currentUser.phone && (!state.members.length || isCurrentUserRoomOwner())) {
     state.feedbackAdmin.ownerPhone = normalizePhone(currentUser.phone);
     if (!state.feedbackAdmin.ownerEmail && currentUser.email) {
       state.feedbackAdmin.ownerEmail = currentUser.email;
@@ -987,12 +1244,17 @@ function ensureCurrentUserInRoom() {
   }
 
   // Match strictly by userId or phone — NEVER overwrite a different user's member record
-  const matched = state.members.find(
-    m => (m.userId && m.userId === myId) || (myPhone && normalizePhone(m.phone) === myPhone)
-  );
+  const matched = state.members.find(m => m.userId && m.userId === myId)
+    || state.members.find(m => myPhone && normalizePhone(m.phone) === myPhone);
   if (matched) {
-    if (!matched.userId) { matched.userId = myId; changed = true; }
-    if (myName && matched.name !== myName) { matched.name = myName; changed = true; }
+    // Khác mã mà vẫn được máy chủ cho vào phòng: cùng một người vừa tạo lại tài khoản
+    const isLinked = matched.userId === myId;
+    if (!isLinked) { matched.userId = myId; changed = true; }
+    // Chỗ đã gắn tài khoản trong phòng lấy từ máy chủ: tên khác nghĩa là vừa đổi ở máy khác, nhận tên mới chứ không ghi tên cũ đè lên
+    if (isLinked && Number(state.version || 0) > 0 && matched.name && matched.name !== myName) {
+      currentUser.name = matched.name;
+      saveSession(currentUser);
+    } else if (myName && matched.name !== myName) { matched.name = myName; changed = true; }
     if (currentUser.email && matched.email !== currentUser.email) { matched.email = currentUser.email; changed = true; }
   } else if (Number(state.version || 0) > 0 && state.members.length > 0) {
     // Phòng đã đồng bộ từ server và không còn thành viên này -> đã bị xóa khỏi phòng, KHÔNG tự thêm lại!
@@ -1068,9 +1330,7 @@ function isCurrentUserRoomOwner() {
   if (!currentUser || !state || !Array.isArray(state.members) || !state.members.length) return false;
   const owner = getRoomOwnerMember();
   if (!owner) return false;
-  if (currentUser.id && owner.userId && owner.userId === currentUser.id) return true;
-  const myPhone = normalizePhone(currentUser.phone);
-  return !!(myPhone && normalizePhone(owner.phone) === myPhone);
+  return isMemberCurrentUser(owner);
 }
 
 function getRoomDeputyMember() {
@@ -1088,9 +1348,7 @@ function isCurrentUserRoomDeputy() {
   if (!currentUser || !state) return false;
   const dep = getRoomDeputyMember();
   if (!dep) return false;
-  if (currentUser.id && dep.userId && dep.userId === currentUser.id) return true;
-  const myPhone = normalizePhone(currentUser.phone);
-  return !!(myPhone && normalizePhone(dep.phone) === myPhone);
+  return isMemberCurrentUser(dep);
 }
 
 function canCurrentUserApproveMembers() {
@@ -1102,9 +1360,7 @@ function canCurrentUserVerifyExpense(exp) {
   if (!exp || !currentUser || !state || !Array.isArray(state.members)) return false;
   const payer = state.members.find(m => m.id === exp.payerId);
   if (!payer) return false;
-  if (currentUser.id && payer.userId && payer.userId === currentUser.id) return true;
-  const myPhone = normalizePhone(currentUser.phone);
-  return !!(myPhone && normalizePhone(payer.phone) === myPhone);
+  return isMemberCurrentUser(payer);
 }
 
 /**

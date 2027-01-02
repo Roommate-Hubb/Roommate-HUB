@@ -22,6 +22,13 @@ function getActiveAppsScriptSecret() {
   return (typeof APPS_SCRIPT_SECRET !== 'undefined' ? String(APPS_SCRIPT_SECRET || '') : '').trim();
 }
 
+// Mỗi lần bấm gửi Email có một mã. Mất câu trả lời thì bấm lại trong 10 phút vẫn dùng đúng mã cũ, máy chủ nhận ra và không gửi thư lần nữa.
+const mailRequestIds = new Map();
+function getMailRequestKey(payload) {
+  if (payload.event !== 'monthly_fund_report' && payload.event !== 'duty_reminder') return '';
+  return [payload.event, payload.roomCode, payload.memberEmail, payload.date || payload.month, payload.task].join('|');
+}
+
 /**
  * Gửi payload tới Google Apps Script ở chế độ CORS chuẩn (không dùng no-cors)
  * để đọc được HTTP status và phản hồi JSON { ok: true/false } thật từ server.
@@ -39,6 +46,13 @@ async function sendWebhookPayload(payload, successMsg) {
   const bodyObj = { ...payload };
   if (secret) bodyObj.secret = secret;
   if (sessionToken && !bodyObj.sessionToken) bodyObj.sessionToken = sessionToken;
+  const mailKey = getMailRequestKey(payload);
+  if (mailKey) {
+    const last = mailRequestIds.get(mailKey);
+    const request = last && Date.now() - last.at < 10 * 60 * 1000 ? last : { id: generateUid('rq'), at: Date.now() };
+    mailRequestIds.set(mailKey, request);
+    bodyObj.requestId = request.id;
+  }
 
   try {
     const res = await fetch(endpoint, {
@@ -47,7 +61,7 @@ async function sendWebhookPayload(payload, successMsg) {
       body: JSON.stringify(bodyObj)
     });
     if (!res.ok) {
-      showToast(`Google Apps Script báo lỗi HTTP ${res.status}. Chưa gửi được!`, 'error');
+      showToast(`Máy chủ báo lỗi (HTTP ${res.status}) nên chưa rõ đã gửi được chưa. Hãy bấm lại, bấm lại không bị gửi trùng.`, 'error');
       return false;
     }
     let data = null;
@@ -57,9 +71,10 @@ async function sendWebhookPayload(payload, successMsg) {
       data = null;
     }
     if (!data || typeof data !== 'object') {
-      showToast('Máy chủ trả về phản hồi không đọc được nên chưa chắc đã gửi. Hãy kiểm tra lại quyền triển khai Web App.', 'error');
+      showToast('Máy chủ trả về phản hồi không đọc được nên chưa rõ đã gửi được chưa. Hãy bấm lại, bấm lại không bị gửi trùng. Vẫn bị như vậy thì nhờ người quản lý web kiểm tra quyền triển khai Web App.', 'error');
       return false;
     }
+    mailRequestIds.delete(mailKey); // đã có câu trả lời rõ ràng, lần bấm sau là một lần gửi mới
     if (data.ok === false) {
       showToast(data.error || 'Google Apps Script từ chối yêu cầu (sai mã bảo mật hoặc chưa cấu hình).', 'error');
       return false;
@@ -68,7 +83,7 @@ async function sendWebhookPayload(payload, successMsg) {
     if (doneMsg) showToast(doneMsg, 'success');
     return data;
   } catch (e) {
-    showToast('Không thể kết nối tới Google Apps Script (kiểm tra mạng hoặc quyền triển khai Web App).', 'error');
+    showToast('Không nhận được trả lời của máy chủ nên chưa rõ đã gửi được chưa. Hãy kiểm tra mạng rồi bấm lại, bấm lại không bị gửi trùng.', 'error');
     return false;
   }
 }
@@ -406,10 +421,10 @@ function renderZaloSection() {
             ${item.reminded ? '<span class="text-[10px] font-semibold text-brand-700 bg-brand-50 px-2 py-0.5 rounded-full">Đã nhắc</span>' : ''}
           </div>
           <div class="flex flex-wrap gap-1.5">
-            <button data-send-zalo="${item.id}" class="flex-1 min-w-[90px] py-2 px-2.5 rounded-lg bg-brand-600 text-white text-[11px] font-semibold hover:bg-brand-700 inline-flex items-center justify-center gap-1"><i data-lucide="send" class="w-3 h-3"></i> Mở Zalo</button>
-            ${memberEmail ? `<a href="${mailHref}" target="_blank" rel="noopener" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 inline-flex items-center gap-1"><i data-lucide="mail" class="w-3 h-3"></i> Gmail</a>` : `<button data-missing-email="${item.id}" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-400 text-[11px] font-semibold hover:bg-slate-50 inline-flex items-center gap-1"><i data-lucide="mail" class="w-3 h-3"></i> Gmail</button>`}
-            <button data-copy-item="${item.id}" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50">Copy</button>
-            ${getActiveAppsScriptUrl() && memberEmail ? `<button data-webhook-item="${item.id}" class="py-2 px-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">Gửi Email Bot</button>` : ''}
+            <button data-send-zalo="${escapeHtml(item.id)}" class="flex-1 min-w-[90px] py-2 px-2.5 rounded-lg bg-brand-600 text-white text-[11px] font-semibold hover:bg-brand-700 inline-flex items-center justify-center gap-1"><i data-lucide="send" class="w-3 h-3"></i> Mở Zalo</button>
+            ${memberEmail ? `<a href="${mailHref}" target="_blank" rel="noopener" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50 inline-flex items-center gap-1"><i data-lucide="mail" class="w-3 h-3"></i> Gmail</a>` : `<button data-missing-email="${escapeHtml(item.id)}" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-400 text-[11px] font-semibold hover:bg-slate-50 inline-flex items-center gap-1"><i data-lucide="mail" class="w-3 h-3"></i> Gmail</button>`}
+            <button data-copy-item="${escapeHtml(item.id)}" class="py-2 px-2.5 rounded-lg border border-slate-200 text-slate-700 text-[11px] font-semibold hover:bg-slate-50">Copy</button>
+            ${getActiveAppsScriptUrl() && memberEmail ? `<button data-webhook-item="${escapeHtml(item.id)}" class="py-2 px-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">Gửi Email Bot</button>` : ''}
           </div>
         </div>
       `;

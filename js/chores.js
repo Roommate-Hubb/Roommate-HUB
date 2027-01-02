@@ -230,7 +230,7 @@ function renderChores() {
         <div class="grid grid-cols-7 gap-1">
           ${[1, 2, 3, 4, 5, 6, 0].map(dow => {
             const busy = Array.isArray(m.busyDays) && m.busyDays.includes(dow);
-            return `<button data-toggle-busy="${m.id}|${dow}" class="min-h-[36px] sm:min-h-0 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
+            return `<button data-toggle-busy="${escapeHtml(m.id)}|${dow}" class="min-h-[36px] sm:min-h-0 py-1.5 rounded-lg text-[11px] font-semibold border transition ${
               busy ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
             }">${DAY_LABELS[dow]}</button>`;
           }).join('')}
@@ -330,10 +330,10 @@ function renderChores() {
             </div>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <button data-remind-item="${item.id}" class="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1">
+            <button data-remind-item="${escapeHtml(item.id)}" class="min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px] font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1">
               <i data-lucide="send" class="w-3 h-3"></i> Nhắc
             </button>
-            <button data-done-item="${item.id}" class="min-h-[38px] sm:min-h-0 px-3.5 py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition ${
+            <button data-done-item="${escapeHtml(item.id)}" class="min-h-[38px] sm:min-h-0 px-3.5 py-1.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1 transition ${
               item.done ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-brand-50 hover:text-brand-700'
             }">
               <i data-lucide="${item.done ? 'check-circle-2' : 'circle'}" class="w-3.5 h-3.5"></i> ${item.done ? 'Đã xong' : 'Xong'}

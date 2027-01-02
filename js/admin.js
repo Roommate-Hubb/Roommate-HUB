@@ -120,11 +120,41 @@ function collectAllRoomFeedbacks() {
 
 function formatAdminTime(isoStr) {
   if (!isoStr) return '--';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(isoStr))) return fmtDateVN(isoStr); // góp ý chỉ lưu ngày, không có giờ
   const d = new Date(isoStr);
   if (Number.isNaN(d.getTime())) return '--';
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} • ${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
 }
 
+
+// Ngày theo giờ trên máy (cùng cách tính với isoDate), không theo giờ quốc tế
+function localDayOf(isoStr) {
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// Sửa hoặc xóa góp ý của một phòng trên máy chủ. Trả về false nếu máy chủ chưa nhận.
+async function sendAdminFeedbackChange(roomCode, feedbackId, action, handled) {
+  if (!getActiveAppsScriptUrl()) return true;
+  // Góp ý vừa gửi ở phòng đang mở có thể chưa lên máy chủ
+  if (state && state.roomCode === roomCode) await flushPendingBeforeLeave(15000);
+  const res = await callCloudAuthApi({ event: 'admin_update_feedback', roomCode, feedbackId, action, handled: !!handled });
+  if (res && res.ok) return true;
+  showToast('Chưa lưu được lên máy chủ: ' + ((res && res.error) || 'vui lòng thử lại.'), 'error');
+  return false;
+}
+
+// Ghi thay đổi đã được máy chủ nhận vào bản lưu trên máy này
+function applyAdminFeedbackLocally(roomCode, change) {
+  const isOpenRoom = !!(state && state.roomCode === roomCode);
+  const rooms = loadRoomsMap();
+  const room = isOpenRoom ? state : rooms[roomCode];
+  if (!room || !Array.isArray(room.feedbacks)) return;
+  room.feedbacks = change(room.feedbacks);
+  if (isOpenRoom) saveState({ skipCloud: !!getActiveAppsScriptUrl() });
+  else saveRoomsMap(rooms);
+}
 
 function renderAdminDashboard() {
   updateAdminNavVisibility();
@@ -144,8 +174,8 @@ function renderAdminDashboard() {
   const avgRating = ratedFeedbacks.length
     ? (ratedFeedbacks.reduce((s, f) => s + Number(f.rating || 0), 0) / ratedFeedbacks.length).toFixed(1)
     : '--';
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const todayLogins = logs.filter(l => String(l.timestamp || '').startsWith(todayStr)).length;
+  const todayStr = isoDate(0);
+  const todayLogins = logs.filter(l => l && localDayOf(l.timestamp) === todayStr).length;
 
   kpiWrap.innerHTML = `
     <div class="card p-4">
@@ -280,32 +310,36 @@ function renderAdminDashboard() {
     }).join('');
 
     fbListEl.querySelectorAll('[data-admin-toggle-fb]').forEach(btn => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         const [rCode, fbId] = btn.dataset.adminToggleFb.split('|');
         const rooms = loadRoomsMap();
         const targetRoom = (state && state.roomCode === rCode) ? state : rooms[rCode];
         if (!targetRoom || !Array.isArray(targetRoom.feedbacks)) return;
         const item = targetRoom.feedbacks.find(x => x.id === fbId);
         if (!item) return;
-        item.adminHandled = !item.adminHandled;
-        if (state && state.roomCode === rCode) saveState();
-        else saveRoomsMap(rooms);
+        const handled = !item.adminHandled;
+        btn.disabled = true;
+        const saved = await sendAdminFeedbackChange(rCode, fbId, 'toggle', handled);
+        btn.disabled = false;
+        if (!saved) return;
+        applyAdminFeedbackLocally(rCode, list => list.map(x => (x && x.id === fbId ? { ...x, adminHandled: handled } : x)));
         renderAdminDashboard();
-        showToast(item.adminHandled ? 'Đã đánh dấu phản hồi là Đã xử lý.' : 'Đã mở lại phản hồi.', 'success');
+        showToast(handled ? 'Đã đánh dấu phản hồi là Đã xử lý.' : 'Đã mở lại phản hồi.', 'success');
       };
     });
 
     fbListEl.querySelectorAll('[data-admin-del-fb]').forEach(btn => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         const [rCode, fbId] = btn.dataset.adminDelFb.split('|');
         if (!window.confirm('Bạn có chắc muốn xóa lượt đánh giá / phản hồi này?')) return;
         const rooms = loadRoomsMap();
         const targetRoom = (state && state.roomCode === rCode) ? state : rooms[rCode];
         if (!targetRoom || !Array.isArray(targetRoom.feedbacks)) return;
-        if (typeof trackDeletedRoomItem === 'function' && state && state.roomCode === rCode) trackDeletedRoomItem(fbId);
-        targetRoom.feedbacks = targetRoom.feedbacks.filter(x => x.id !== fbId);
-        if (state && state.roomCode === rCode) saveState();
-        else saveRoomsMap(rooms);
+        btn.disabled = true;
+        const saved = await sendAdminFeedbackChange(rCode, fbId, 'delete');
+        btn.disabled = false;
+        if (!saved) return;
+        applyAdminFeedbackLocally(rCode, list => list.filter(x => x && x.id !== fbId));
         renderAdminDashboard();
         if (typeof renderFeedback === 'function') renderFeedback();
         showToast('Đã xóa lượt đánh giá.', 'dark');
@@ -407,7 +441,7 @@ async function confirmAdminDeleteUser() {
     adminDeleteTarget = null;
     closeModal('adminDeleteModal');
     if (!res || !res.ok || !res.deleted) {
-      showAdminDeleteNote(res && res.offline
+      showAdminDeleteNote(res && (res.offline || res.badReply)
         ? 'Chưa nhận được phản hồi từ máy chủ nên chưa rõ đã xóa hay chưa. Hãy bấm "Xóa tài khoản" lần nữa để kiểm tra: nếu báo không có tài khoản thì đã xóa xong.'
         : describeAdminDeleteError(res));
       return;

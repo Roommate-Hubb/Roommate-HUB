@@ -91,6 +91,8 @@ function openRoleConfirmModal({ type, target, currentDeputyName, onConfirm }) {
 function isMemberCurrentUser(m) {
   if (!m || !currentUser) return false;
   if (currentUser.id && m.userId && m.userId === currentUser.id) return true;
+  // Đã có chỗ riêng gắn đúng tài khoản thì người khác trùng SĐT không phải là mình (máy chủ cũng xét như vậy)
+  if (m.userId && currentUser.id && state && (state.members || []).some(x => x && x.userId === currentUser.id)) return false;
   const myPhone = normalizePhone(currentUser.phone);
   return !!(myPhone && normalizePhone(m.phone) === myPhone);
 }
@@ -156,7 +158,7 @@ function computeExpenseModalShares() {
   if (mode === 'owner_fund') {
     let totalW = 0;
     checked.forEach(pid => {
-      const inp = document.querySelector(`.exp-weight-input[data-pid="${pid}"]`);
+      const inp = document.querySelector(`.exp-weight-input[data-pid="${CSS.escape(pid)}"]`);
       const w = Math.max(0, Number(inp ? inp.value : 1) || 0);
       weights[pid] = w;
       totalW += w;
@@ -177,7 +179,7 @@ function computeExpenseModalShares() {
   // mode === 'custom'
   let sum = 0;
   checked.forEach(pid => {
-    const inp = document.querySelector(`.exp-custom-input[data-pid="${pid}"]`);
+    const inp = document.querySelector(`.exp-custom-input[data-pid="${CSS.escape(pid)}"]`);
     const v = Math.max(0, Math.round(Number(inp ? inp.value : 0) || 0));
     shares[pid] = v;
     sum += v;
@@ -210,11 +212,11 @@ function renderExpenseParticipantsInputs() {
       return `
         <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white">
           <label class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
-            <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${m.id}" ${isChecked ? 'checked' : ''} />
+            <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${escapeHtml(m.id)}" ${isChecked ? 'checked' : ''} />
             <span class="truncate font-medium">${escapeHtml(m.name)}${ownerTag}</span>
           </label>
           <div class="flex items-center gap-1 shrink-0">
-            <input type="number" min="0" step="0.5" value="1" data-pid="${m.id}" class="exp-weight-input w-16 px-2 py-1 rounded-lg border border-slate-200 text-xs text-right font-semibold" />
+            <input type="number" min="0" step="0.5" value="1" data-pid="${escapeHtml(m.id)}" class="exp-weight-input w-16 px-2 py-1 rounded-lg border border-slate-200 text-xs text-right font-semibold" />
             <span class="text-[11px] text-slate-500">phần</span>
           </div>
         </div>`;
@@ -223,18 +225,18 @@ function renderExpenseParticipantsInputs() {
       return `
         <div class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white">
           <label class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
-            <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${m.id}" ${isChecked ? 'checked' : ''} />
+            <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${escapeHtml(m.id)}" ${isChecked ? 'checked' : ''} />
             <span class="truncate font-medium">${escapeHtml(m.name)}${ownerTag}</span>
           </label>
           <div class="flex items-center gap-1 shrink-0">
-            <input type="number" min="0" step="1000" value="${isChecked ? (customDefaults[m.id] ?? '') : 0}" data-pid="${m.id}" class="exp-custom-input w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs text-right font-semibold" placeholder="VNĐ" />
+            <input type="number" min="0" step="1000" value="${isChecked ? (customDefaults[m.id] ?? '') : 0}" data-pid="${escapeHtml(m.id)}" class="exp-custom-input w-24 px-2 py-1 rounded-lg border border-slate-200 text-xs text-right font-semibold" placeholder="VNĐ" />
             <span class="text-[11px] text-slate-500">đ</span>
           </div>
         </div>`;
     }
     return `
       <label class="flex items-center gap-2 px-2.5 py-2 rounded-xl border border-slate-200 text-xs cursor-pointer hover:bg-slate-50">
-        <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${m.id}" ${isChecked ? 'checked' : ''} />
+        <input type="checkbox" class="exp-part-chk accent-emerald-600" value="${escapeHtml(m.id)}" ${isChecked ? 'checked' : ''} />
         <span class="truncate">${escapeHtml(m.name)}${ownerTag}</span>
       </label>`;
   }).join('');
@@ -299,7 +301,7 @@ function openExpenseModal(options = {}) {
     : null;
   document.getElementById('expDate').value = isoDate(0);
   document.getElementById('expPayer').innerHTML = state.members
-    .map(m => `<option value="${m.id}">${escapeHtml(m.name)}${isMemberRoomOwner(m) ? ' (Chủ phòng)' : ''}</option>`)
+    .map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}${isMemberRoomOwner(m) ? ' (Chủ phòng)' : ''}</option>`)
     .join('');
   const defaultPayer = opts.presetOwnerFund ? (owner || meMember) : (meMember || owner);
   if (defaultPayer) document.getElementById('expPayer').value = defaultPayer.id;
@@ -423,7 +425,7 @@ function renderMembersModal() {
       if (editingMemberId === m.id && isMe) {
         const currentGmail = ((currentUser && currentUser.email) || m.email || '').trim().toLowerCase();
         return `
-          <form data-edit-member-form="${m.id}" data-gmail-now="${escapeHtml(currentGmail)}" novalidate class="p-3.5 rounded-xl bg-brand-50/70 border border-brand-200 space-y-2.5">
+          <form data-edit-member-form="${escapeHtml(m.id)}" data-gmail-now="${escapeHtml(currentGmail)}" novalidate class="p-3.5 rounded-xl bg-brand-50/70 border border-brand-200 space-y-2.5">
             <div class="flex items-center justify-between gap-2">
               <p class="text-[11px] font-bold text-brand-800">Chỉnh sửa thông tin tài khoản của bạn</p>
               <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">Cần xác thực Gmail</span>
@@ -441,7 +443,7 @@ function renderMembersModal() {
               </p>
               <div class="flex gap-2">
                 <input name="otpCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="Nhập mã OTP 6 số từ Gmail" class="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-brand-500" />
-                <button type="button" data-send-edit-otp="${m.id}" class="shrink-0 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-[11px] font-semibold hover:bg-brand-100 transition">Gửi mã OTP</button>
+                <button type="button" data-send-edit-otp="${escapeHtml(m.id)}" class="shrink-0 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 text-brand-700 text-[11px] font-semibold hover:bg-brand-100 transition">Gửi mã OTP</button>
               </div>
             </div>
             <div data-new-email-box class="hidden p-2.5 rounded-xl bg-white border border-brand-200/80 space-y-2">
@@ -476,15 +478,15 @@ function renderMembersModal() {
                 ${isMe ? '<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-brand-50 text-brand-700 shrink-0">Bạn</span>' : ''}
               </div>
               <p class="text-[11px] text-slate-500 break-all leading-snug" title="${escapeHtml((m.phone || '') + (m.email ? ' • ' + m.email : ''))}">${escapeHtml(m.phone || 'Chưa có SĐT')}${m.email ? ` • ${escapeHtml(m.email)}` : ''}</p>
-              ${isMe ? `<button data-upload-qr="${m.id}" class="text-[11px] font-semibold text-brand-700 hover:underline mt-0.5 py-0.5">${m.qrImage ? 'Đổi ảnh QR nhận tiền' : '+ Tải ảnh QR nhận tiền'}</button>` : ''}
+              ${isMe ? `<div class="flex flex-wrap gap-3"><button data-upload-qr="${escapeHtml(m.id)}" class="text-[11px] font-semibold text-brand-700 hover:underline mt-0.5 py-0.5">${m.qrImage ? 'Đổi ảnh QR nhận tiền' : '+ Tải ảnh QR nhận tiền'}</button>${m.qrImage ? `<button data-clear-qr="${escapeHtml(m.id)}" class="text-[11px] font-semibold text-rose-600 hover:underline mt-0.5 py-0.5">Xóa ảnh QR</button>` : ''}</div>` : ''}
             </div>
           </div>
           <div class="flex flex-wrap items-center justify-end gap-1.5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-200/70">
-            ${isCurrentUserRoomOwner() && !isMemberRoomOwner(m) ? `<button data-set-deputy="${m.id}" class="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-sky-700 hover:bg-sky-50 transition" title="${typeof isMemberRoomDeputy === 'function' && isMemberRoomDeputy(m) ? 'Gỡ chức Phó phòng' : 'Chọn làm Phó phòng'}">${typeof isMemberRoomDeputy === 'function' && isMemberRoomDeputy(m) ? 'Gỡ Phó phòng' : 'Phó phòng'}</button>` : ''}
-            ${isCurrentUserRoomOwner() && !isMemberRoomOwner(m) ? `<button data-set-owner="${m.id}" class="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-amber-700 hover:bg-amber-50 transition" title="Chuyển nhượng quyền Chủ phòng">Nhượng quyền</button>` : ''}
-            ${isMe ? `<button data-edit-member="${m.id}" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-brand-700 hover:bg-brand-50 transition">Sửa</button>` : ''}
+            ${isCurrentUserRoomOwner() && !isMemberRoomOwner(m) ? `<button data-set-deputy="${escapeHtml(m.id)}" class="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-sky-700 hover:bg-sky-50 transition" title="${typeof isMemberRoomDeputy === 'function' && isMemberRoomDeputy(m) ? 'Gỡ chức Phó phòng' : 'Chọn làm Phó phòng'}">${typeof isMemberRoomDeputy === 'function' && isMemberRoomDeputy(m) ? 'Gỡ Phó phòng' : 'Phó phòng'}</button>` : ''}
+            ${isCurrentUserRoomOwner() && !isMemberRoomOwner(m) ? `<button data-set-owner="${escapeHtml(m.id)}" class="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-amber-700 hover:bg-amber-50 transition" title="Chuyển nhượng quyền Chủ phòng">Nhượng quyền</button>` : ''}
+            ${isMe ? `<button data-edit-member="${escapeHtml(m.id)}" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-brand-700 hover:bg-brand-50 transition">Sửa</button>` : ''}
             ${canRemove
-              ? `<button data-remove-member="${m.id}" class="rmh-touch-danger px-2.5 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 transition">Xóa</button>`
+              ? `<button data-remove-member="${escapeHtml(m.id)}" class="rmh-touch-danger px-2.5 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 transition">Xóa</button>`
               : ''}
           </div>
         </div>
@@ -501,10 +503,19 @@ function renderMembersModal() {
       const mid = btn.dataset.setOwner;
       const target = state.members.find(x => x.id === mid);
       if (!target || isMemberRoomOwner(target)) return;
+      if (!target.userId) {
+        showToast(`${target.name} chưa có tài khoản trong phòng nên chưa nhận quyền Chủ phòng được.`, 'error');
+        return;
+      }
       openRoleConfirmModal({
         type: 'owner',
         target,
         onConfirm: () => {
+          if (!state.members.some(m => m.id === target.id)) {
+            showToast(`${target.name} không còn trong phòng nên không chuyển quyền được.`, 'error');
+            renderMembersModal();
+            return;
+          }
           state.ownerMemberId = target.id;
           if (typeof stampRoomMeta === 'function') stampRoomMeta('ownerMemberId');
           if (state.deputyMemberId === target.id) {
@@ -512,6 +523,7 @@ function renderMembersModal() {
             if (typeof stampRoomMeta === 'function') stampRoomMeta('deputyMemberId');
           }
           if (!state.feedbackAdmin) state.feedbackAdmin = { ownerPhone: '', ownerEmail: '', webhookUrl: '', pinHash: '' };
+          state.feedbackAdmin.pinHash = ''; // mã PIN là của chủ cũ, chủ mới tự đặt mã của mình
           if (target.phone) state.feedbackAdmin.ownerPhone = normalizePhone(target.phone);
           if (target.email) state.feedbackAdmin.ownerEmail = target.email;
           logHistory(`Đã chuyển quyền Chủ phòng cho ${target.name}.`);
@@ -823,6 +835,10 @@ function renderMembersModal() {
     };
   });
 
+  container.querySelectorAll('[data-clear-qr]').forEach(btn => {
+    btn.onclick = () => clearMyQrImage(btn.dataset.clearQr);
+  });
+
   container.querySelectorAll('[data-remove-member]').forEach(btn => {
     btn.onclick = () => {
       const mid = btn.dataset.removeMember;
@@ -866,6 +882,45 @@ function renderMembersModal() {
   if (window.lucide) lucide.createIcons();
 }
 
+async function clearMyQrImage(memberId) {
+  const m = state.members.find(x => x.id === memberId);
+  if (!m || !isMemberCurrentUser(m)) {
+    showToast('Chỉ chủ tài khoản mới có thể xóa ảnh QR của chính mình.', 'error');
+    return;
+  }
+  if (!m.qrImage || !window.confirm('Xóa ảnh QR nhận tiền của bạn? Cả phòng sẽ không còn thấy ảnh này.')) return;
+  const prevQr = m.qrImage;
+  m.qrImage = '';
+  markRoomDirty('memberQrs', m.id);
+  if (!saveState()) {
+    m.qrImage = prevQr;
+    return;
+  }
+  logHistory(`Đã xóa ảnh QR nhận tiền của ${m.name}.`);
+  saveState();
+  renderMembersModal();
+  renderAll();
+  if (!getActiveAppsScriptUrl()) {
+    showToast('Đã xóa ảnh QR trên máy này.', 'success');
+    return;
+  }
+  showToast('Đã xóa ảnh QR trên máy này, đang báo cho cả phòng...', 'dark');
+  const lastToast = window.__toastTimer;
+  const roomCode = state.roomCode;
+  if (await flushPendingBeforeLeave(15000)) {
+    // Hỏi lại cho chắc: Code.gs bản v60 trở về trước không cho xóa ảnh QR
+    const check = await fetchRoomFromCloud(roomCode, 0, { returnMeta: true });
+    const saved = check.ok && check.room && (check.room.members || []).find(x => x && x.id === memberId);
+    if (saved && saved.qrImage) {
+      showToast('Máy chủ chưa xóa được ảnh QR. Hãy nhờ người quản lý web cập nhật Code.gs bản mới.', 'error');
+    } else {
+      showToast('Đã xóa ảnh QR của bạn. Cả phòng không còn thấy ảnh này.', 'success');
+    }
+  } else if (window.__toastTimer === lastToast) { // máy chủ báo lỗi riêng thì giữ nguyên thông báo đó
+    showToast('Ảnh QR mới xóa trên máy này, chưa báo được cho cả phòng. Web sẽ tự gửi lại khi có mạng.', 'error');
+  }
+}
+
 function blockTaskEditIfMember() {
   if (canCurrentUserApproveMembers()) return false;
   showToast('Chỉ Chủ phòng hoặc Phó phòng mới sửa được danh sách việc trực.', 'error');
@@ -883,12 +938,12 @@ function renderTasksModal() {
             <p class="text-xs font-bold text-slate-900 truncate">${escapeHtml(t.name)}</p>
             <p class="text-[11px] text-slate-500">Độ nặng: ${t.weight >= 3 ? 'Nặng' : t.weight === 2 ? 'Trung bình' : 'Nhẹ'}</p>
           </div>
-          ${state.tasks.length > 1 ? `<button type="button" data-remove-task="${t.id}" class="rmh-touch-danger px-2.5 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 shrink-0 transition">Xóa</button>` : ''}
+          ${state.tasks.length > 1 ? `<button type="button" data-remove-task="${escapeHtml(t.id)}" class="rmh-touch-danger px-2.5 py-1.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 shrink-0 transition">Xóa</button>` : ''}
         </div>
         <div class="flex flex-wrap items-center gap-1">
           ${orderedDays.map(d => {
             const active = days.includes(d);
-            return `<button type="button" data-task-day="${t.id}|${d}" class="px-2 py-1 rounded-lg text-[11px] font-semibold border transition ${
+            return `<button type="button" data-task-day="${escapeHtml(t.id)}|${d}" class="px-2 py-1 rounded-lg text-[11px] font-semibold border transition ${
               active ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
             }">${DAY_LABELS[d]}</button>`;
           }).join('')}
@@ -950,6 +1005,40 @@ function readRoomSettings() {
   };
 }
 
+// Hộp Cài đặt đang mở mà máy khác vừa đổi: cập nhật các ô người dùng chưa đụng tới, giữ nguyên ô đang sửa
+function refreshSettingsModal() {
+  const now = readRoomSettings();
+  [['setRoomName', 'roomName'], ['setBudget', 'monthlyBudget'], ['setPaymentDueDay', 'paymentDueDay']].forEach(([id, field]) => {
+    const el = document.getElementById(id);
+    if (!el || el === document.activeElement || el.value !== String(settingsAtOpen[field])) return;
+    el.value = now[field];
+    settingsAtOpen[field] = now[field];
+  });
+  const approvalEl = document.getElementById('setRequireJoinApproval');
+  if (approvalEl && approvalEl.checked === settingsAtOpen.requireJoinApproval) {
+    approvalEl.checked = now.requireJoinApproval;
+    settingsAtOpen.requireJoinApproval = now.requireJoinApproval;
+  }
+  applySettingsPermissions();
+}
+
+function refreshOpenModals() {
+  const isOpen = id => {
+    const el = document.getElementById(id);
+    return !!el && el.classList.contains('flex') && !el.classList.contains('modal-closing');
+  };
+  if (isOpen('membersModal')) {
+    if (editingMemberId && !state.members.some(m => m.id === editingMemberId)) editingMemberId = null;
+    const isReviewing = !!document.querySelector('#joinRequestsSection button:disabled'); // đang chờ máy chủ duyệt người xin vào
+    if (!isReviewing) {
+      if (editingMemberId) renderJoinRequestsPanel(); // đang sửa thông tin của mình: không đụng vào ô đang gõ
+      else renderMembersModal();
+    }
+  }
+  if (isOpen('tasksModal')) renderTasksModal();
+  if (isOpen('settingsModal') && settingsAtOpen) refreshSettingsModal();
+}
+
 function openSettingsModal() {
   settingsAtOpen = readRoomSettings();
   document.getElementById('setRoomName').value = state.roomName;
@@ -957,10 +1046,18 @@ function openSettingsModal() {
   const dueEl = document.getElementById('setPaymentDueDay');
   if (dueEl) dueEl.value = state.paymentDueDay || 5;
   const reqAppEl = document.getElementById('setRequireJoinApproval');
+  if (reqAppEl) reqAppEl.checked = state.requireJoinApproval !== false;
+  applySettingsPermissions();
+  syncThemeControls();
+  openModal('settingsModal');
+}
+
+// Ô nào được sửa, nút nào được thấy trong hộp Cài đặt theo chức vụ hiện tại
+function applySettingsPermissions() {
+  const reqAppEl = document.getElementById('setRequireJoinApproval');
   const reqWrap = document.getElementById('setRequireJoinApprovalWrap');
   if (reqAppEl) {
     const canManage = typeof canCurrentUserApproveMembers === 'function' && canCurrentUserApproveMembers();
-    reqAppEl.checked = state.requireJoinApproval !== false;
     reqAppEl.disabled = !canManage;
     if (reqWrap) reqWrap.classList.toggle('opacity-60', !canManage);
   }
@@ -973,8 +1070,6 @@ function openSettingsModal() {
   if (saveSetBtn) saveSetBtn.classList.toggle('hidden', !canEditRoomSettings);
   const resetBtn = document.getElementById('resetDataBtn');
   if (resetBtn) resetBtn.classList.toggle('hidden', !isCurrentUserRoomOwner());
-  syncThemeControls();
-  openModal('settingsModal');
 }
 
 function initModalEvents() {
@@ -1241,7 +1336,7 @@ function initModalEvents() {
       const name = (document.getElementById('newMemberName')?.value || '').trim() || 'bạn cùng phòng';
       memberSendOtpBtn.disabled = true;
       memberSendOtpBtn.textContent = 'Đang gửi...';
-      const resp = await callEmailOtpApi({ event: 'send_email_otp', email, name, purpose: `Xác nhận thành viên phòng ${state.roomName}` });
+      const resp = await callEmailOtpApi({ event: 'send_email_otp', email, name, sessionToken: (currentUser && currentUser.sessionToken) || '', purpose: `Xác nhận thành viên phòng ${state.roomName}` });
       memberSendOtpBtn.disabled = false;
       memberSendOtpBtn.textContent = 'Gửi lại';
       if (resp.ok) {
@@ -1384,7 +1479,7 @@ function initModalEvents() {
     }
     const next = { roomName: nextRoomName, monthlyBudget: budgetRaw };
     const dueEl = document.getElementById('setPaymentDueDay');
-    if (dueEl) next.paymentDueDay = Math.max(1, Math.min(28, Number(dueEl.value) || 5));
+    if (dueEl) next.paymentDueDay = Math.max(1, Math.min(28, Math.round(Number(dueEl.value) || 5)));
     const reqAppEl = document.getElementById('setRequireJoinApproval');
     if (reqAppEl && typeof canCurrentUserApproveMembers === 'function' && canCurrentUserApproveMembers()) {
       next.requireJoinApproval = !!reqAppEl.checked;
@@ -1401,19 +1496,46 @@ function initModalEvents() {
     showToast('Đã lưu cài đặt!', 'success');
   };
 
-  document.getElementById('resetDataBtn').onclick = () => {
+  document.getElementById('resetDataBtn').onclick = async () => {
+    const resetBtn = document.getElementById('resetDataBtn');
+    if (resetBtn.disabled) return;
     if (!isCurrentUserRoomOwner()) {
       showToast('Chỉ Chủ phòng mới có quyền xóa toàn bộ dữ liệu phòng.', 'error');
       return;
     }
     if (!window.confirm('CẢNH BÁO: Thao tác này sẽ xóa toàn bộ khoản chi, lịch trực, ghi chú, tin chat VÀ xóa các thành viên khác khỏi phòng để tạo lại phòng trống. Bạn có chắc muốn tiếp tục?')) return;
-    const oldCode = state.roomCode;
-    state = createDefaultState(currentUser);
-    state.roomCode = oldCode || state.roomCode;
+    if (getActiveAppsScriptUrl()) {
+      resetBtn.disabled = true;
+      showToast('Đang đặt lại phòng trên máy chủ...', 'dark');
+      let res;
+      try {
+        res = await resetRoomOnCloud();
+      } finally {
+        resetBtn.disabled = false;
+      }
+      if (!res.ok) {
+        if (res.left) return; // đã đăng xuất hoặc chuyển phòng trong lúc chờ
+        if (res.code === 'not_member') {
+          leaveRemovedRoom(res);
+          return;
+        }
+        showToast(
+          res.unsent
+            ? 'Chưa đặt lại phòng, dữ liệu vẫn còn nguyên: trên máy còn thay đổi chưa gửi được. Hãy kiểm tra mạng rồi bấm lại.'
+            : res.offline || res.badReply
+              ? `${res.error} Chưa rõ phòng đã đặt lại xong chưa: đợi khoảng nửa phút, nếu dữ liệu cũ vẫn còn thì bấm lại.`
+              : `Chưa đặt lại phòng, dữ liệu vẫn còn nguyên. ${res.error || ''}`.trim(),
+          'error'
+        );
+        pullRoomFromCloudIfNewer(true);
+        return;
+      }
+    } else {
+      state = buildEmptyRoom();
+      saveState();
+    }
     if (typeof resetAIChatBox === 'function') resetAIChatBox();
     applyTheme();
-    saveState();
-    if (typeof flushCloudRoomSync === 'function') flushCloudRoomSync({ forceReplace: true });
     closeModal('settingsModal');
     renderAll();
     setTab('dashboard');
